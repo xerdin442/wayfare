@@ -13,9 +13,11 @@ func CreateDriversCollection(db *mongo.Database, name string) (*mongo.Collection
 
 	jsonSchema := bson.M{
 		"bsonType": "object",
-		"required": []string{"name", "profile_picture", "car_plate"},
+		"required": []string{"name", "email", "password", "profile_picture", "car_package", "car_plate"},
 		"properties": bson.M{
-			"name": bson.M{"bsonType": "string"},
+			"name":     bson.M{"bsonType": "string"},
+			"email":    bson.M{"bsonType": "string"},
+			"password": bson.M{"bsonType": "string"},
 			"car_package": bson.M{
 				"enum":        []string{"luxury", "sedan", "suv"},
 				"description": "must be one of the approved car packages",
