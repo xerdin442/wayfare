@@ -30,15 +30,18 @@ func main() {
 	// Initialize logger
 	zerolog.SetGlobalLevel(zerolog.InfoLevel)
 
+	// Initialize database
 	database := storage.InitializeDatabase(ctx, env.MongoUri)
 	cache := storage.InitializeCache(ctx, env.RedisUri)
 
+	// Initialize message bus
 	rmq := messaging.NewRabbitMQ(env.AmqpUri)
 	defer rmq.Close()
 
+	// Setup repository and service
 	repo := repo.NewDriverRepository(database)
-	svc := service.NewDriverService(repo, rmq)
-	h := events.NewDriverEventsHandler(repo, rmq, cache)
+	svc := service.NewDriverService(repo)
+	h := events.NewDriverEventsHandler(rmq, cache)
 
 	w := messaging.NewEventWorker(rmq, messaging.AssignDriverQueue)
 	w.RegisterHandler(
