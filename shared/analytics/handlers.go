@@ -20,12 +20,12 @@ func NewAnalyticsEventHandler(conn clickhouse.Conn) *AnalyticsEventHandler {
 func (h *AnalyticsEventHandler) HandleAnalyticsEvent(ctx context.Context, p messaging.AmqpDeliveryPayload) error {
 	var msg messaging.AmqpMessage
 	if err := json.Unmarshal(p.Body, &msg); err != nil {
-		return fmt.Errorf("Failed to unmarshal message from %s event: %v", p.RoutingKey, err)
+		return fmt.Errorf("failed to unmarshal message from %s event: %v", p.RoutingKey, err)
 	}
 
 	var payload messaging.AnalyticsQueuePayload
 	if err := json.Unmarshal(msg.Data, &payload); err != nil {
-		return fmt.Errorf("Failed to unmarshal payload from %s event: %v", p.RoutingKey, err)
+		return fmt.Errorf("failed to unmarshal payload from %s event: %v", p.RoutingKey, err)
 	}
 	e := payload.Event
 
@@ -48,7 +48,7 @@ func (h *AnalyticsEventHandler) HandleAnalyticsEvent(ctx context.Context, p mess
 		e.PaymentProvider, e.PaymentStatus, e.Amount, e.TransactionFee,
 		e.PlatformSplit, e.DriverSplit, e.DriverTip, e.DriverStatus,
 	); err != nil {
-		return fmt.Errorf("Failed to insert analytics event: %v", err)
+		return fmt.Errorf("failed to insert analytics event: %v", err)
 	}
 
 	return nil

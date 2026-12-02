@@ -13,10 +13,11 @@ func (m *Middleware) CustomRequestLogger() gin.HandlerFunc {
 		start := time.Now()
 		path := c.Request.URL.Path
 		query := c.Request.URL.RawQuery
+		method := c.Request.Method
 
 		// Attach a request-scoped logger to the context
 		reqLogger := log.With().
-			Str("method", c.Request.Method).
+			Str("method", method).
 			Str("path", path).
 			Logger()
 		c.Request = c.Request.WithContext(reqLogger.WithContext(c.Request.Context()))
@@ -35,7 +36,7 @@ func (m *Middleware) CustomRequestLogger() gin.HandlerFunc {
 		latency := fmt.Sprintf("%.2fms", float64(time.Since(start).Milliseconds()))
 
 		event.
-			Str("method", c.Request.Method).
+			Str("method", method).
 			Int("status", status).
 			Str("path", path).
 			Str("query", query).

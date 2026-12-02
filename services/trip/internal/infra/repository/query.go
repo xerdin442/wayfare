@@ -117,11 +117,10 @@ func (r *TripRepository) GetRegionBounds(ctx context.Context, pickupCoords orb.P
 	var region *models.RegionModel
 	err := r.regionColl.FindOne(ctx, filter).Decode(&region)
 	if err != nil {
-		log.Error().Err(err).Str("collection", "regions").Msg("Database query error")
-
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			return nil, util.ErrUnsupportedLocation
 		}
+		log.Error().Err(err).Str("collection", "regions").Msg("Database query error")
 		return nil, err
 	}
 
@@ -161,11 +160,10 @@ func (r *TripRepository) GetTripByID(ctx context.Context, tripId string) (*model
 	var trip models.TripModel
 	err = r.tripColl.FindOne(ctx, bson.M{"_id": tripIdHex}).Decode(&trip)
 	if err != nil {
-		log.Error().Err(err).Str("collection", "trips").Msg("Database query error")
-
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			return nil, util.ErrDocumentNotFound
 		}
+		log.Error().Err(err).Str("collection", "trips").Msg("Database query error")
 		return nil, err
 	}
 
@@ -192,11 +190,10 @@ func (r *TripRepository) CreateTrip(ctx context.Context, fareId, userId string) 
 	}).Decode(&rideFare)
 
 	if err != nil {
-		log.Error().Err(err).Str("collection", "ride_fares").Msg("Database query error")
-
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			return nil, util.ErrTripSessionExpired
 		}
+		log.Error().Err(err).Str("collection", "ride_fares").Msg("Database query error")
 		return nil, err
 	}
 
@@ -237,7 +234,9 @@ func (r *TripRepository) UpdateTrip(ctx context.Context, tripId string, data *Tr
 		return nil, err
 	}
 
-	updateData := bson.M{}
+	updateData := bson.M{
+		"updated_at": time.Now(),
+	}
 
 	if data.DriverID != "" {
 		driverIdHex, err := bson.ObjectIDFromHex(data.DriverID)
@@ -267,8 +266,6 @@ func (r *TripRepository) UpdateTrip(ctx context.Context, tripId string, data *Tr
 	if data.DriverTip != 0 {
 		updateData["driver_tip"] = data.DriverTip
 	}
-
-	updateData["updated_at"] = time.Now()
 
 	update := bson.M{
 		"$set": updateData,

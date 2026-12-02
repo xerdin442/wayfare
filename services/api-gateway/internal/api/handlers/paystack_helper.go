@@ -138,7 +138,7 @@ findBankCode:
 		return "", err
 	}
 
-	trasnferRecipientResp, err := h.sendApiRequest(
+	transferRecipientResp, err := h.sendApiRequest(
 		ctx,
 		"POST",
 		"/transferrecipient",
@@ -148,15 +148,15 @@ findBankCode:
 		return "", err
 	}
 
-	var trasnferRecipient contracts.TransferRecipientResponse
-	if err := json.Unmarshal(trasnferRecipientResp, &trasnferRecipient); err != nil {
+	var transferRecipient contracts.TransferRecipientResponse
+	if err := json.Unmarshal(transferRecipientResp, &transferRecipient); err != nil {
 		log.Error().Err(err).Msg("Failed to unmarshal paystack transfer recipient response")
 		return "", err
 	}
 
-	if !trasnferRecipient.Status || trasnferRecipient.Data.RecipientCode == "" {
-		return "", fmt.Errorf("paystack did not create a transfer recipient: %s", trasnferRecipient.Message)
+	if !transferRecipient.Status || transferRecipient.Data.RecipientCode == "" {
+		return "", fmt.Errorf("failed to create transfer recipient: %s", transferRecipient.Message)
 	}
 
-	return trasnferRecipient.Data.RecipientCode, nil
+	return transferRecipient.Data.RecipientCode, nil
 }

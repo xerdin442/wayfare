@@ -20,7 +20,6 @@ func formatErrorMessage(fe validator.FieldError) string {
 			bound = "at most"
 		}
 
-		// min/max count items on slices (e.g. file uploads) and characters on strings
 		unit := "characters"
 		if fe.Kind() == reflect.Slice {
 			unit = "items"

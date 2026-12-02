@@ -1,30 +1,48 @@
 package contracts
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/xerdin442/wayfare/shared/types"
 )
+
+// WebsocketErrorType is the message type sent back when a client's request fails
+const WebsocketErrorType = "error"
+
+// TripOfferTTL is how long a driver has to accept or decline a trip request
+const TripOfferTTL = 60 * time.Second
+
+// TripOfferKey identifies the trip a driver has been offered. The driver service writes
+// it when sending a trip request, and the gateway consumes it when the driver responds,
+// so only the driver who was offered a trip can accept or decline it.
+func TripOfferKey(tripId, driverId string) string {
+	return fmt.Sprintf("trip_offer:%s:%s", tripId, driverId)
+}
 
 type WebsocketMessage struct {
 	Type string `json:"type"`
 	Data any    `json:"data,omitempty"`
 }
 
+type WebsocketErrorResponse struct {
+	RequestType string `json:"requestType"`
+	Message     string `json:"message"`
+}
+
 type TripChatRequest struct {
-	TripId    string `json:"tripId"`
-	Message   string `json:"message"`
-	Recipient string `json:"recipient"`
+	TripId  string `json:"tripId"`
+	Message string `json:"message"`
 }
 
 type DriverTripActionRequest struct {
-	Trip   types.Trip   `json:"trip"`
-	Driver types.Driver `json:"driver,omitempty"`
+	Trip types.Trip `json:"trip"`
 }
 
+// TripId is set while the driver is on a trip, and the location is forwarded to that trip's rider
 type DriverLocationUpdateRequest struct {
-	Coords  types.Coordinate `json:"coords"`
-	RiderId string           `json:"riderId,omitempty"`
+	Coords types.Coordinate `json:"coords"`
+	TripId string           `json:"tripId,omitempty"`
 }
 
 type RegionBoundsRequest struct {

@@ -49,11 +49,11 @@ func SetupProvider(ctx context.Context, cfg *AnalyticsConfig) (driver.Conn, erro
 	}
 
 	if pingErr != nil {
-		return nil, fmt.Errorf("Could not connect to analytics provider after 10 attempts. %v", pingErr)
+		return nil, fmt.Errorf("failed to connect to analytics provider after 10 attempts. %v", pingErr)
 	}
 
 	if err := models.CreateAnalyticsTable(ctx, conn); err != nil {
-		return nil, fmt.Errorf("Failed to create analytics table: %v", err)
+		return nil, fmt.Errorf("failed to create analytics table: %v", err)
 	}
 
 	return conn, nil

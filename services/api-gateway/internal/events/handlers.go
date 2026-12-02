@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/gorilla/websocket"
 	"github.com/xerdin442/wayfare/services/api-gateway/internal/api/base"
 	"github.com/xerdin442/wayfare/shared/analytics"
 	"github.com/xerdin442/wayfare/shared/contracts"
@@ -26,39 +25,40 @@ func NewGatewayEventsHandler(c *base.Config) *GatewayEventsHandler {
 func (h *GatewayEventsHandler) HandleOutgoingWebsocketMessages(ctx context.Context, p messaging.AmqpDeliveryPayload) error {
 	var msg messaging.AmqpMessage
 	if err := json.Unmarshal(p.Body, &msg); err != nil {
-		return fmt.Errorf("Failed to unmarshal message from gateway queue: %v", err)
+		return fmt.Errorf("failed to unmarshal message from gateway queue: %v", err)
 	}
 
 	var payload contracts.WebsocketMessage
 	if err := json.Unmarshal(msg.Data, &payload); err != nil {
-		return fmt.Errorf("Failed to unmarshal payload from %s event: %v", p.RoutingKey, err)
+		return fmt.Errorf("failed to unmarshal payload from %s event: %v", p.RoutingKey, err)
 	}
 
 	userId := strings.TrimPrefix(p.RoutingKey, "user.")
-	val, exists := h.cfg.ConnManager.Load(userId)
+	client, online := h.cfg.Connections.Get(userId)
 
-	if !exists {
+	if !online {
 		switch payload.Type {
 		case string(messaging.DriverEventTripRequest):
 			var response types.Trip
 			dataBytes, _ := json.Marshal(payload.Data)
 			if err := json.Unmarshal(dataBytes, &response); err != nil {
-				return fmt.Errorf("Failed to unmarshal trip_request response: %v", err)
+				return fmt.Errorf("failed to unmarshal trip_request response: %v", err)
 			}
 
 			// Find another driver if the previously matched driver is offline
-			data, err := json.Marshal(messaging.AssignDriverQueuePayload{
-				Trip: response,
+			driverServiceData, err := json.Marshal(messaging.AssignDriverQueuePayload{
+				Trip:     response,
+				DriverID: userId,
 			})
 			if err != nil {
-				return fmt.Errorf("Failed to marshal assign_driver queue payload: %v", err)
+				return fmt.Errorf("failed to marshal assign_driver queue payload: %v", err)
 			}
 
 			if err := h.cfg.Queue.PublishMessage(
 				ctx,
 				messaging.ServicesExchange,
 				messaging.TripEventDriverNotAvailable,
-				messaging.AmqpMessage{Data: data},
+				messaging.AmqpMessage{Data: driverServiceData},
 			); err != nil {
 				return err
 			}
@@ -75,7 +75,7 @@ func (h *GatewayEventsHandler) HandleOutgoingWebsocketMessages(ctx context.Conte
 				TripID: response.Trip.ID,
 			})
 			if err != nil {
-				return fmt.Errorf("Failed to marshal trip_update queue payload: %v", err)
+				return fmt.Errorf("failed to marshal trip_update queue payload: %v", err)
 			}
 
 			if err := h.cfg.Queue.PublishMessage(
@@ -92,7 +92,7 @@ func (h *GatewayEventsHandler) HandleOutgoingWebsocketMessages(ctx context.Conte
 				Type: string(messaging.TripCmdAborted),
 			})
 			if err != nil {
-				return fmt.Errorf("Failed to marshal websocket message: %v", err)
+				return fmt.Errorf("failed to marshal websocket message: %v", err)
 			}
 
 			if err := h.cfg.Queue.PublishMessage(
@@ -110,7 +110,7 @@ func (h *GatewayEventsHandler) HandleOutgoingWebsocketMessages(ctx context.Conte
 				Status:   types.DriverStatusOnline,
 			})
 			if err != nil {
-				return fmt.Errorf("Failed to marshal driver_update queue payload: %v", err)
+				return fmt.Errorf("failed to marshal driver_update queue payload: %v", err)
 			}
 
 			if err := h.cfg.Queue.PublishMessage(
@@ -132,13 +132,15 @@ func (h *GatewayEventsHandler) HandleOutgoingWebsocketMessages(ctx context.Conte
 			}
 
 		default:
-			return fmt.Errorf("Invalid user ID received by gateway queue: %s", userId)
+			return fmt.Errorf("invalid user id received by gateway queue: %s", userId)
 		}
+
+		// The offline user has been handled above; there's no connection to write to
+		return nil
 	}
 
-	conn, _ := val.(*websocket.Conn)
-	if err := conn.WriteJSON(payload); err != nil {
-		return fmt.Errorf("Failed to send websocket message: %v", err)
+	if err := client.Send(payload); err != nil {
+		return fmt.Errorf("failed to send websocket message: %v", err)
 	}
 
 	return nil

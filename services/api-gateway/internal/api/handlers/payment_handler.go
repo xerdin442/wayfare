@@ -26,12 +26,6 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-var (
-	ErrInvalidWebhookSignature = errors.New("invalid webhook signature")
-	ErrInvalidWebhookEvent     = errors.New("invalid webhook event")
-	ErrEmptyWebhookPayload     = errors.New("empty webhook payload")
-)
-
 func (h *RouteHandler) HandleInitiateCheckout(c *gin.Context) {
 	// Start tracer
 	ctx, span := h.cfg.Tracer.Start(c.Request.Context(), "HandleInitiateCheckout")
@@ -172,7 +166,7 @@ func (h *RouteHandler) HandlePaymentCallback(c *gin.Context) {
 		expectedSignature := hex.EncodeToString(mac.Sum(nil))
 
 		if !hmac.Equal([]byte(expectedSignature), []byte(paystackSignature)) {
-			tracing.HandleError(span, ErrInvalidWebhookSignature)
+			tracing.HandleError(span, util.ErrInvalidWebhookSignature)
 			logger.Error().Msg("Invalid paystack signature")
 			c.Status(http.StatusBadRequest)
 			return
@@ -187,7 +181,7 @@ func (h *RouteHandler) HandlePaymentCallback(c *gin.Context) {
 		}
 
 		if !strings.HasPrefix(req.Event, "charge.") && !strings.HasPrefix(req.Event, "transfer.") {
-			tracing.HandleError(span, ErrInvalidWebhookEvent)
+			tracing.HandleError(span, util.ErrInvalidWebhookEvent)
 			logger.Warn().Msgf("Invalid paystack webhook event: %s", req.Event)
 			c.Status(http.StatusBadRequest)
 			return
@@ -197,7 +191,7 @@ func (h *RouteHandler) HandlePaymentCallback(c *gin.Context) {
 		queuePayload.PaystackWebhook = req
 	} else if flutterwaveSignature != "" {
 		if subtle.ConstantTimeCompare([]byte(h.cfg.Env.FlutterwaveVerifHash), []byte(flutterwaveSignature)) != 1 {
-			tracing.HandleError(span, ErrInvalidWebhookSignature)
+			tracing.HandleError(span, util.ErrInvalidWebhookSignature)
 			logger.Error().Msg("Invalid flutterwave signature")
 			c.Status(http.StatusBadRequest)
 			return
@@ -212,7 +206,7 @@ func (h *RouteHandler) HandlePaymentCallback(c *gin.Context) {
 		}
 
 		if !strings.HasPrefix(req.Event, "charge.") {
-			tracing.HandleError(span, ErrInvalidWebhookEvent)
+			tracing.HandleError(span, util.ErrInvalidWebhookEvent)
 			logger.Warn().Msg("Invalid flutterwave webhook event")
 			c.Status(http.StatusBadRequest)
 			return
@@ -221,7 +215,7 @@ func (h *RouteHandler) HandlePaymentCallback(c *gin.Context) {
 		queuePayload.Provider = types.ProviderFlutterwave
 		queuePayload.FlutterwaveWebhook = req
 	} else {
-		tracing.HandleError(span, ErrEmptyWebhookPayload)
+		tracing.HandleError(span, util.ErrEmptyWebhookPayload)
 		logger.Error().Msg("No webhook payload received")
 		c.Status(http.StatusBadRequest)
 		return

@@ -40,7 +40,7 @@ type OpenweatherApiResponse struct {
 
 type SignupDetails struct {
 	Email    string `form:"email" binding:"required,email"`
-	Password string `form:"password" binding:"required,min=8,max=72"` // bcrypt rejects passwords over 72 bytes (the validator counts characters, so this covers ASCII)
+	Password string `form:"password" binding:"required,min=8,max=72"`
 	Name     string `form:"name" binding:"required"`
 	Phone    string `form:"phone" binding:"required"`
 }
@@ -52,7 +52,7 @@ type SignupDriverRequest struct {
 	CarModel           string                  `form:"carModel" binding:"required"`
 	CarColor           string                  `form:"carColor" binding:"required"`
 	CarPlate           string                  `form:"carPlate" binding:"required"`
-	AccountNumber      string                  `form:"accountNumber" binding:"required,numeric,len=10"` // NUBAN
+	AccountNumber      string                  `form:"accountNumber" binding:"required,numeric,len=10"`
 	AccountName        string                  `form:"accountName" binding:"required"`
 	BankName           string                  `form:"bankName" binding:"required"`
 }

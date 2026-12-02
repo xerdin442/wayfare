@@ -178,3 +178,20 @@ func MapPbTrips(trips []*pb.Trip) []types.Trip {
 
 	return result
 }
+
+func MapPbDriver(driver *pb.Driver) types.Driver {
+	return types.Driver{
+		ID:                  driver.Id,
+		Name:                driver.Name,
+		Email:               driver.Email,
+		Phone:               driver.Phone,
+		ProfilePicture:      driver.ProfilePicture,
+		CarPlate:            driver.CarPlate,
+		CarModel:            driver.CarModel,
+		CarColor:            driver.CarColor,
+		PackageSlug:         types.CarPackage(driver.PackageSlug),
+		CurrentRating:       driver.CurrentRating,
+		TotalCompletedTrips: driver.TotalCompletedTrips,
+		Tier:                types.DriverTier(driver.Tier),
+	}
+}

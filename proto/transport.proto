@@ -57,6 +57,7 @@ message TripDetailsResponse {
   string user_id   = 2;
   string region    = 3;
   string driver_id = 4; // Empty until a driver is assigned
+  string status    = 5;
 }
 
 message TripHistoryRequest {

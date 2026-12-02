@@ -49,11 +49,10 @@ func (r *DriverRepository) GetDriverByID(ctx context.Context, driverId string) (
 	var driver models.DriverModel
 	err = r.driverColl.FindOne(ctx, bson.M{"_id": driverIdHex}).Decode(&driver)
 	if err != nil {
-		log.Error().Err(err).Str("collection", "drivers").Msg("Database query error")
-
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			return nil, util.ErrDocumentNotFound
 		}
+		log.Error().Err(err).Str("collection", "drivers").Msg("Database query error")
 		return nil, err
 	}
 

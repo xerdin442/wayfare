@@ -6,6 +6,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/xerdin442/wayfare/services/api-gateway/internal/api/base"
+	"github.com/xerdin442/wayfare/services/api-gateway/internal/api/middleware"
 )
 
 type RouteHandler struct {
@@ -19,6 +20,7 @@ func New(c *base.Config) *RouteHandler {
 		ws: websocket.Upgrader{
 			ReadBufferSize:  1024,
 			WriteBufferSize: 1024,
+			Subprotocols:    []string{middleware.WebsocketAuthProtocol},
 			CheckOrigin: func(r *http.Request) bool {
 				if c.Env.Environment == "development" {
 					return true

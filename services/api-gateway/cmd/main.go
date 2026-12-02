@@ -15,6 +15,7 @@ import (
 	"github.com/xerdin442/wayfare/services/api-gateway/internal/client"
 	"github.com/xerdin442/wayfare/services/api-gateway/internal/events"
 	"github.com/xerdin442/wayfare/services/api-gateway/internal/secrets"
+	"github.com/xerdin442/wayfare/services/api-gateway/internal/ws"
 	"github.com/xerdin442/wayfare/shared/analytics"
 	"github.com/xerdin442/wayfare/shared/messaging"
 	"github.com/xerdin442/wayfare/shared/metrics"
@@ -37,25 +38,25 @@ func main() {
 
 	g, ctx := errgroup.WithContext(ctx)
 
+	serviceName := "api-gateway"
+
 	// Initialize tracer
-	tracerCfg := &tracing.TraceConfig{
-		ServiceName:       "api-gateway",
+	traceShutdown, err := tracing.InitTracer(ctx, &tracing.TraceConfig{
+		ServiceName:       serviceName,
 		Environment:       env.Environment,
 		CollectorEndpoint: env.TraceCollectorEndpoint,
 		Insecure:          env.Environment != "production",
-	}
-	traceShutdown, err := tracing.InitTracer(ctx, tracerCfg)
+	})
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to initialize tracer")
 	}
 	defer traceShutdown(ctx)
 
 	// Initialize metrics
-	metricsCfg := &metrics.MetricConfig{
-		ServiceName: "api-gateway",
+	metricsShutdown, err := metrics.InitMetrics(ctx, &metrics.MetricConfig{
+		ServiceName: serviceName,
 		Environment: env.Environment,
-	}
-	metricsShutdown, err := metrics.InitMetrics(ctx, metricsCfg)
+	})
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to initialize metrics")
 	}
@@ -89,17 +90,18 @@ func main() {
 	defer grpcClients.Close()
 
 	baseCfg := &base.Config{
-		Env:     env,
-		Cache:   cache,
-		Clients: grpcClients,
-		Queue:   rmq,
+		Env:         env,
+		Cache:       cache,
+		Connections: ws.NewHub(),
+		Clients:     grpcClients,
+		Queue:       rmq,
 		Uploader: &storage.FileUploadConfig{
 			Folder:      "wayfare/uploads",
 			CloudName:   env.CloudinaryName,
 			ApiKey:      env.CloudinaryApiKey,
 			CloudSecret: env.CloudinarySecret,
 		},
-		Tracer:     tracing.GetTracer(tracerCfg.ServiceName),
+		Tracer:     tracing.GetTracer(serviceName),
 		HttpClient: tracing.NewHttpClient(),
 	}
 

@@ -130,8 +130,8 @@ func (s *TripService) checkWeatherConditions(pickupCoords orb.Point) (float64, e
 		return 0, err
 	}
 
-	weatherId := int(openweatherResp.Weather[0].ID)
-	var surgeFactor float64 = 1.0
+	weatherId := openweatherResp.Weather[0].ID
+	surgeFactor := 1.0
 
 	switch {
 	case weatherId >= 200 && weatherId <= 232: // Thunderstorm
@@ -255,6 +255,7 @@ func (s *TripService) GetTripDetails(ctx context.Context, req *pb.TripDetailsReq
 		UserId:   trip.UserID.Hex(),
 		Region:   trip.Region,
 		DriverId: driverId,
+		Status:   string(trip.Status),
 	}, nil
 }
 

@@ -74,7 +74,7 @@ func (s *RiderService) Signup(ctx context.Context, req *pb.SignupRiderRequest) (
 	}
 
 	if existingRider != nil {
-		return nil, status.Error(codes.AlreadyExists, "Rider already exists with this email")
+		return nil, status.Error(codes.AlreadyExists, "rider already exists with this email")
 	}
 
 	rider, err := s.repo.CreateRiderAccount(ctx, req)

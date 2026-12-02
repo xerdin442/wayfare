@@ -16,7 +16,7 @@ import (
 	"github.com/xerdin442/wayfare/shared/util"
 )
 
-// MaxImageSize is the largest image accepted for upload (5MB)
+// MaxImageSize is the largest image size accepted for upload (5MB)
 const MaxImageSize = 5 << 20
 
 type FileUploadConfig struct {

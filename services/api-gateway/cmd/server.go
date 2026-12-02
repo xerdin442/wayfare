@@ -46,7 +46,7 @@ func (app *application) serve() error {
 
 	err = <-shutdownError
 	if err != nil {
-		log.Error().Err(err).Msg("Could not stop server stopped gracefully")
+		log.Error().Err(err).Msg("Could not stop server gracefully")
 		server.Close()
 
 		return err

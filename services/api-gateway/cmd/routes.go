@@ -9,6 +9,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/xerdin442/wayfare/services/api-gateway/internal/api/handlers"
 	"github.com/xerdin442/wayfare/services/api-gateway/internal/api/middleware"
+	"github.com/xerdin442/wayfare/shared/types"
 	"go.opentelemetry.io/contrib/instrumentation/github.com/gin-gonic/gin/otelgin"
 )
 
@@ -54,8 +55,8 @@ func (app *application) routes() http.Handler {
 	// Websockets
 	ws := r.Group("/ws")
 	{
-		ws.GET("/drivers", otelgin.Middleware("ws.drivers"), h.HandleDriversConnection)
-		ws.GET("/riders", otelgin.Middleware("ws.riders"), h.HandleRidersConnection)
+		ws.GET("/drivers", m.WebsocketGuard(types.RoleDriver), h.HandleDriversConnection)
+		ws.GET("/riders", m.WebsocketGuard(types.RoleRider), h.HandleRidersConnection)
 	}
 
 	v1 := r.Group("/api/v1")

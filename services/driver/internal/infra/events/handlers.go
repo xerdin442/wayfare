@@ -41,13 +41,13 @@ func (h *DriverEventsHandler) calculateDriverSplit(ctx context.Context, driverID
 	var splitRate float64
 	switch driver.Tier {
 	case types.TierGold:
-		splitRate = 0.88
-	case types.TierSilver:
 		splitRate = 0.85
+	case types.TierSilver:
+		splitRate = 0.75
 	case types.TierBronze:
-		splitRate = 0.80
+		splitRate = 0.70
 	default:
-		splitRate = 0.80
+		splitRate = 0.70
 	}
 
 	driverSplit := int64(float64(rideFare) * splitRate)
@@ -57,16 +57,22 @@ func (h *DriverEventsHandler) calculateDriverSplit(ctx context.Context, driverID
 func (h *DriverEventsHandler) FindAndAssignDriver(ctx context.Context, p messaging.AmqpDeliveryPayload) error {
 	var msg messaging.AmqpMessage
 	if err := json.Unmarshal(p.Body, &msg); err != nil {
-		return fmt.Errorf("Failed to unmarshal message from %s event: %v", p.RoutingKey, err)
+		return fmt.Errorf("failed to unmarshal message from %s event: %v", p.RoutingKey, err)
 	}
 
 	var payload messaging.AssignDriverQueuePayload
 	if err := json.Unmarshal(msg.Data, &payload); err != nil {
-		return fmt.Errorf("Failed to unmarshal payload from %s event: %v", p.RoutingKey, err)
+		return fmt.Errorf("failed to unmarshal payload from %s event: %v", p.RoutingKey, err)
+	}
+
+	// Send malformed trip to DLQ
+	geometry := payload.Trip.SelectedFare.Route.Geometry
+	if len(geometry) == 0 || geometry[0] == nil || len(geometry[0].Coordinates) == 0 || geometry[0].Coordinates[0] == nil {
+		return fmt.Errorf("trip %s has no pickup coordinates", payload.Trip.ID)
 	}
 
 	// Find available drivers within 5km of the trip request
-	pickup := payload.Trip.SelectedFare.Route.Geometry[0].Coordinates[0]
+	pickup := geometry[0].Coordinates[0]
 	nearbyDrivers, err := h.cache.GeoSearch(ctx, "drivers_locations", &redis.GeoSearchQuery{
 		Longitude:  pickup.Longitude,
 		Latitude:   pickup.Latitude,
@@ -75,25 +81,25 @@ func (h *DriverEventsHandler) FindAndAssignDriver(ctx context.Context, p messagi
 		Sort:       "ASC",
 	}).Result()
 	if err != nil {
-		return fmt.Errorf("Failed to find nearby drivers: %v", err)
+		return fmt.Errorf("failed to find nearby drivers: %v", err)
 	}
 
 	// Blacklist uninterested driver
 	cacheKey := fmt.Sprintf("blacklisted_drivers:%s", payload.Trip.ID)
 	if p.RoutingKey == string(messaging.TripEventDriverNotInterested) {
 		if err := h.cache.SAdd(ctx, cacheKey, payload.DriverID).Err(); err != nil {
-			return fmt.Errorf("Failed to blacklist uninterested driver: %v", err)
+			return fmt.Errorf("failed to blacklist uninterested driver: %v", err)
 		}
 
 		if err := h.cache.Expire(ctx, cacheKey, 15*time.Minute).Err(); err != nil {
-			return fmt.Errorf("Failed to set expiry on blacklisted drivers: %v", err)
+			return fmt.Errorf("failed to set expiry on blacklisted drivers: %v", err)
 		}
 	}
 
 	// Fetch blacklisted drivers
 	blacklistedDrivers, err := h.cache.SMembers(ctx, cacheKey).Result()
 	if err != nil && err != redis.Nil {
-		log.Error().Err(err).Msg("Failed to fetch blacklisted drivers")
+		log.Error().Err(err).Msg("failed to fetch blacklisted drivers")
 	}
 
 	// Check active presence of nearby drivers
@@ -127,14 +133,14 @@ func (h *DriverEventsHandler) FindAndAssignDriver(ctx context.Context, p messagi
 
 	// No drivers found
 	if targetDriverID == "" {
-		log.Warn().Str("trip_id", payload.Trip.ID).Msg("No drivers available for this trip")
+		log.Warn().Str("trip_id", payload.Trip.ID).Msg("no drivers available for this trip")
 
 		// Update trip status
 		tripServiceData, err := json.Marshal(messaging.TripUpdateQueuePayload{
 			TripID: payload.Trip.ID,
 		})
 		if err != nil {
-			return fmt.Errorf("Failed to marshal trip_update queue payload: %v", err)
+			return fmt.Errorf("failed to marshal trip_update queue payload: %v", err)
 		}
 
 		if err := h.bus.PublishMessage(
@@ -143,7 +149,7 @@ func (h *DriverEventsHandler) FindAndAssignDriver(ctx context.Context, p messagi
 			messaging.TripEventNoDriversFound,
 			messaging.AmqpMessage{Data: tripServiceData},
 		); err != nil {
-			return fmt.Errorf("Failed to publish %s event: %v", messaging.TripEventNoDriversFound, err)
+			return fmt.Errorf("failed to publish %s event: %v", messaging.TripEventNoDriversFound, err)
 		}
 
 		// Notify the rider there are no available drivers
@@ -151,7 +157,7 @@ func (h *DriverEventsHandler) FindAndAssignDriver(ctx context.Context, p messagi
 			Type: string(messaging.TripEventNoDriversFound),
 		})
 		if err != nil {
-			return fmt.Errorf("Failed to marshal websocket message: %v", err)
+			return fmt.Errorf("failed to marshal websocket message: %v", err)
 		}
 
 		if err := h.bus.PublishMessage(
@@ -160,10 +166,19 @@ func (h *DriverEventsHandler) FindAndAssignDriver(ctx context.Context, p messagi
 			messaging.AmqpEvent(fmt.Sprintf("user.%s", payload.Trip.UserID)),
 			messaging.AmqpMessage{Data: gatewayData},
 		); err != nil {
-			return fmt.Errorf("Failed to publish gateway event: %v", err)
+			return fmt.Errorf("failed to publish gateway event: %v", err)
 		}
 
 		return nil
+	}
+
+	// Record the offer first, so the assigned driver's action can be verified against it
+	offer, err := json.Marshal(payload.Trip)
+	if err != nil {
+		return fmt.Errorf("failed to marshal trip offer: %v", err)
+	}
+	if err := h.cache.Set(ctx, contracts.TripOfferKey(payload.Trip.ID, targetDriverID), offer, contracts.TripOfferTTL).Err(); err != nil {
+		return fmt.Errorf("failed to store trip offer: %v", err)
 	}
 
 	// Send trip request to eligible driver
@@ -172,7 +187,7 @@ func (h *DriverEventsHandler) FindAndAssignDriver(ctx context.Context, p messagi
 		Data: payload.Trip,
 	})
 	if err != nil {
-		return fmt.Errorf("Failed to marshal websocket message: %v", err)
+		return fmt.Errorf("failed to marshal websocket message: %v", err)
 	}
 
 	if err := h.bus.PublishMessage(
@@ -181,7 +196,7 @@ func (h *DriverEventsHandler) FindAndAssignDriver(ctx context.Context, p messagi
 		messaging.AmqpEvent(fmt.Sprintf("user.%s", targetDriverID)),
 		messaging.AmqpMessage{Data: data},
 	); err != nil {
-		return fmt.Errorf("Failed to publish gateway event: %v", err)
+		return fmt.Errorf("failed to publish gateway event: %v", err)
 	}
 
 	return nil
