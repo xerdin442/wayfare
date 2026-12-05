@@ -64,7 +64,7 @@ func NewRabbitMQ(uri string) *RabbitMQ {
 	return rmq
 }
 
-func (r *RabbitMQ) ConsumeMessages(queueName AmqpQueue, handler func(context.Context, amqp.Delivery) error) error {
+func (r *RabbitMQ) ConsumeMessages(ctx context.Context, queueName AmqpQueue, handler func(context.Context, amqp.Delivery) error) error {
 	// Ensure fair dispatch
 	err := r.channel.Qos(
 		1,     // prefetchCount
@@ -72,7 +72,7 @@ func (r *RabbitMQ) ConsumeMessages(queueName AmqpQueue, handler func(context.Con
 		false, // global
 	)
 	if err != nil {
-		log.Fatal().Err(err).Msg("Failed to set QoS and ensure fair dispatch")
+		return fmt.Errorf("failed to set QoS for %s queue: %w", queueName, err)
 	}
 
 	msgs, err := r.channel.Consume(
@@ -85,63 +85,74 @@ func (r *RabbitMQ) ConsumeMessages(queueName AmqpQueue, handler func(context.Con
 		nil,               // args
 	)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to consume from %s queue: %w", queueName, err)
 	}
 
-	go func() {
-		for msg := range msgs {
-			// Extract trace context from message headers
-			carrier := tracing.AmqpHeadersCarrier(msg.Headers)
-			ctx := otel.GetTextMapPropagator().Extract(context.Background(), carrier)
-
-			ctx, span := r.tracer.Start(ctx, "rabbitmq.consume",
-				trace.WithAttributes(
-					attribute.String("message.destination", msg.Exchange),
-					attribute.String("message.routing_key", msg.RoutingKey),
-				),
-			)
-			defer span.End()
-
-			cfg := retry.DefaultConfig()
-			retryErr := retry.WithBackoff(ctx, cfg, func() error {
-				return handler(ctx, msg)
-			})
-
-			if retryErr != nil {
-				tracing.HandleError(span, retryErr)
-				log.Warn().Err(retryErr).Str("routing_key", string(msg.RoutingKey)).Msgf("Failed to consume message from %s queue", queueName)
-
-				// Attach failure details to trace context
-				headers := amqp.Table{}
-				if msg.Headers != nil {
-					headers = msg.Headers
-				}
-
-				headers["x-death-reason"] = retryErr.Error()
-				headers["x-origin-exchange"] = msg.Exchange
-				headers["x-origin-routing-key"] = msg.RoutingKey
-				headers["x-retry-count"] = cfg.MaxRetries
-				msg.Headers = headers
-
-				// Reject message without requeue and send to the DLQ
-				err = msg.Reject(false)
-				if err != nil {
-					tracing.HandleError(span, err)
-					log.Warn().Err(err).Str("routing_key", string(msg.RoutingKey)).Msg("Failed to send message to DLQ")
-				}
-
-				continue
+	// Process one message at a time. Cancelling the context stops the loop after
+	// the in-flight message, so handlers finish before the worker returns.
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case msg, ok := <-msgs:
+			if !ok {
+				return nil
 			}
-
-			// Acknowledge message only when handler succeeds
-			if ackErr := msg.Ack(false); ackErr != nil {
-				tracing.HandleError(span, ackErr)
-				log.Warn().Err(ackErr).Str("routing_key", string(msg.RoutingKey)).Msg("Failed to Ack message")
-			}
+			r.processDelivery(ctx, queueName, handler, msg)
 		}
-	}()
+	}
+}
 
-	return nil
+// processDelivery handles one message and ends its span before the next delivery.
+func (r *RabbitMQ) processDelivery(parent context.Context, queueName AmqpQueue, handler func(context.Context, amqp.Delivery) error, msg amqp.Delivery) {
+	// Extract trace context from message headers
+	carrier := tracing.AmqpHeadersCarrier(msg.Headers)
+	// Detach from cancellation so an in-flight handler can finish during shutdown
+	ctx := otel.GetTextMapPropagator().Extract(context.WithoutCancel(parent), carrier)
+
+	ctx, span := r.tracer.Start(ctx, "rabbitmq.consume",
+		trace.WithAttributes(
+			attribute.String("message.destination", msg.Exchange),
+			attribute.String("message.routing_key", msg.RoutingKey),
+		),
+	)
+	defer span.End()
+
+	cfg := retry.DefaultConfig()
+	retryErr := retry.WithBackoff(ctx, cfg, func() error {
+		return handler(ctx, msg)
+	})
+
+	if retryErr != nil {
+		tracing.HandleError(span, retryErr)
+		log.Warn().Err(retryErr).Str("routing_key", string(msg.RoutingKey)).Msgf("Failed to consume message from %s queue", queueName)
+
+		// Attach failure details to trace context
+		headers := amqp.Table{}
+		if msg.Headers != nil {
+			headers = msg.Headers
+		}
+
+		headers["x-death-reason"] = retryErr.Error()
+		headers["x-origin-exchange"] = msg.Exchange
+		headers["x-origin-routing-key"] = msg.RoutingKey
+		headers["x-retry-count"] = cfg.MaxRetries
+		msg.Headers = headers
+
+		// Reject message without requeue and send to the DLQ
+		if err := msg.Reject(false); err != nil {
+			tracing.HandleError(span, err)
+			log.Warn().Err(err).Str("routing_key", string(msg.RoutingKey)).Msg("Failed to send message to DLQ")
+		}
+
+		return
+	}
+
+	// Acknowledge message only when handler succeeds
+	if ackErr := msg.Ack(false); ackErr != nil {
+		tracing.HandleError(span, ackErr)
+		log.Warn().Err(ackErr).Str("routing_key", string(msg.RoutingKey)).Msg("Failed to Ack message")
+	}
 }
 
 func (r *RabbitMQ) PublishMessage(ctx context.Context, exchange AmqpExchange, routingKey AmqpEvent, msg AmqpMessage) error {
@@ -212,7 +223,7 @@ func (r *RabbitMQ) setupExchangesAndQueues() error {
 			nil,              // arguments
 		)
 		if err != nil {
-			return fmt.Errorf("Failed to declare exchange: %s: %v", exchange, err)
+			return fmt.Errorf("failed to declare exchange: %s: %v", exchange, err)
 		}
 	}
 
@@ -308,7 +319,7 @@ func (r *RabbitMQ) declareAndBindQueue(queueName AmqpQueue, messageTypes []AmqpE
 		args,              // arguments with DLX config
 	)
 	if err != nil {
-		return fmt.Errorf("Failed to declare queue: %v", err)
+		return fmt.Errorf("failed to declare queue: %v", err)
 	}
 
 	for _, msg := range messageTypes {
@@ -319,7 +330,7 @@ func (r *RabbitMQ) declareAndBindQueue(queueName AmqpQueue, messageTypes []AmqpE
 			false,
 			nil,
 		); err != nil {
-			return fmt.Errorf("Failed to bind %s exchange to %s queue: %v", exchange, q.Name, err)
+			return fmt.Errorf("failed to bind %s exchange to %s queue: %v", exchange, q.Name, err)
 		}
 	}
 

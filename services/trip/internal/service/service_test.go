@@ -81,7 +81,7 @@ func (m *mockBus) PublishMessage(ctx context.Context, exchange messaging.AmqpExc
 	return nil
 }
 
-func (m *mockBus) ConsumeMessages(queueName messaging.AmqpQueue, handler func(context.Context, amqp.Delivery) error) error {
+func (m *mockBus) ConsumeMessages(ctx context.Context, queueName messaging.AmqpQueue, handler func(context.Context, amqp.Delivery) error) error {
 	return nil
 }
 

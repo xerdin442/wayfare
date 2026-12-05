@@ -84,11 +84,14 @@ func (h *DriverEventsHandler) FindAndAssignDriver(ctx context.Context, p messagi
 		return fmt.Errorf("failed to find nearby drivers: %v", err)
 	}
 
-	// Blacklist uninterested driver
+	// Blacklist declined or unavailable drivers, so the same driver isn't picked
+	// again while their presence key is still alive.
 	cacheKey := fmt.Sprintf("blacklisted_drivers:%s", payload.Trip.ID)
-	if p.RoutingKey == string(messaging.TripEventDriverNotInterested) {
+	skipDriver := p.RoutingKey == string(messaging.TripEventDriverNotInterested) ||
+		p.RoutingKey == string(messaging.TripEventDriverNotAvailable)
+	if skipDriver && payload.DriverID != "" {
 		if err := h.cache.SAdd(ctx, cacheKey, payload.DriverID).Err(); err != nil {
-			return fmt.Errorf("failed to blacklist uninterested driver: %v", err)
+			return fmt.Errorf("failed to blacklist unavailable driver: %v", err)
 		}
 
 		if err := h.cache.Expire(ctx, cacheKey, 15*time.Minute).Err(); err != nil {

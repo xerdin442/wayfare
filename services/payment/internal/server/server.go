@@ -4,9 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -20,13 +17,13 @@ type Server struct {
 	grpcServer *grpc.Server
 }
 
-func New() *Server {
+func New(opts ...grpc.ServerOption) *Server {
 	return &Server{
-		grpcServer: grpc.NewServer(tracing.WithTracingInterceptors()...),
+		grpcServer: grpc.NewServer(append(tracing.WithTracingInterceptors(), opts...)...),
 	}
 }
 
-func (s *Server) Start(svc *service.PaymentService, port int) error {
+func (s *Server) Start(ctx context.Context, svc *service.PaymentService, port int) error {
 	// Create listener
 	lis, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
 	if err != nil {
@@ -46,17 +43,13 @@ func (s *Server) Start(svc *service.PaymentService, port int) error {
 		}
 	}()
 
-	// Wait for termination signal or error
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-
+	// Shut down when the root context is cancelled
 	select {
-	case err := <-errChan:
-		return fmt.Errorf("Server error: %w", err)
-	case sig := <-sigChan:
-		log.Info().Str("signal", sig.String()).Msg("Shutting down server...")
+	case <-ctx.Done():
 		s.Shutdown()
 		return nil
+	case err := <-errChan:
+		return fmt.Errorf("Server error: %w", err)
 	}
 }
 

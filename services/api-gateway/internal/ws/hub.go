@@ -1,6 +1,7 @@
 package ws
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"sync"
 	"time"
@@ -24,6 +25,7 @@ const (
 )
 
 type Client struct {
+	ID     string
 	UserID string
 	Role   types.UserRole
 
@@ -41,6 +43,7 @@ func NewClient(conn *websocket.Conn, userID string, role types.UserRole) *Client
 	})
 
 	return &Client{
+		ID:     rand.Text(),
 		UserID: userID,
 		Role:   role,
 		conn:   conn,
@@ -54,7 +57,12 @@ func (c *Client) Send(msg any) error {
 	if err != nil {
 		return err
 	}
+	return c.SendRaw(data)
+}
 
+// SendRaw queues an already-encoded message. The slice is not copied, so callers
+// must not reuse it after the call.
+func (c *Client) SendRaw(data []byte) error {
 	select {
 	case <-c.done:
 		return util.ErrClientClosed

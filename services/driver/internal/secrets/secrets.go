@@ -15,6 +15,8 @@ type Secrets struct {
 	MongoUri               string
 	AmqpUri                string
 	TraceCollectorEndpoint string
+	GrpcTLSCertFile        string
+	GrpcTLSKeyFile         string
 }
 
 func Load() *Secrets {
@@ -25,6 +27,8 @@ func Load() *Secrets {
 		MongoUri:               getStr("MONGO_URI"),
 		AmqpUri:                getStr("AMQP_URI"),
 		TraceCollectorEndpoint: getStr("TRACE_COLLECTOR_ENDPOINT"),
+		GrpcTLSCertFile:        os.Getenv("GRPC_TLS_CERT_FILE"),
+		GrpcTLSKeyFile:         os.Getenv("GRPC_TLS_KEY_FILE"),
 	}
 }
 

@@ -28,11 +28,11 @@ import (
 )
 
 type paymentRepoStub struct {
-	getTripByIDFn           func(ctx context.Context, tripId string) (*models.TripModel, error)
-	getDriverByIDFn         func(ctx context.Context, driverId string) (*models.DriverModel, error)
-	getTransactionByFilter  func(ctx context.Context, id string) (*models.TransactionModel, error)
-	createTransactionFn     func(ctx context.Context, data *repo.CreateTransactionData) (string, error)
-	updateTransactionFn     func(ctx context.Context, txnId string, status types.PaymentStatus, provider types.PaymentProvider) error
+	getTripByIDFn          func(ctx context.Context, tripId string) (*models.TripModel, error)
+	getDriverByIDFn        func(ctx context.Context, driverId string) (*models.DriverModel, error)
+	getTransactionByFilter func(ctx context.Context, id string) (*models.TransactionModel, error)
+	createTransactionFn    func(ctx context.Context, data *repo.CreateTransactionData) (string, error)
+	updateTransactionFn    func(ctx context.Context, txnId string, status types.PaymentStatus, provider types.PaymentProvider) error
 }
 
 func (s *paymentRepoStub) GetTripByID(ctx context.Context, tripId string) (*models.TripModel, error) {
@@ -75,7 +75,7 @@ func (m *payBus) PublishMessage(ctx context.Context, exchange messaging.AmqpExch
 	}
 	return nil
 }
-func (m *payBus) ConsumeMessages(queueName messaging.AmqpQueue, handler func(context.Context, amqp.Delivery) error) error {
+func (m *payBus) ConsumeMessages(ctx context.Context, queueName messaging.AmqpQueue, handler func(context.Context, amqp.Delivery) error) error {
 	return nil
 }
 

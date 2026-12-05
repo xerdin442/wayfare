@@ -19,6 +19,8 @@ type Secrets struct {
 	PaystackApiUrl         string
 	FlutterwaveSecretKey   string
 	FlutterwaveApiUrl      string
+	GrpcTLSCertFile        string
+	GrpcTLSKeyFile         string
 }
 
 func Load() *Secrets {
@@ -33,6 +35,8 @@ func Load() *Secrets {
 		PaystackApiUrl:         getStr("PAYSTACK_API_URL"),
 		FlutterwaveSecretKey:   getStr("FLUTTERWAVE_SECRET_KEY"),
 		FlutterwaveApiUrl:      getStr("FLUTTERWAVE_API_URL"),
+		GrpcTLSCertFile:        os.Getenv("GRPC_TLS_CERT_FILE"),
+		GrpcTLSKeyFile:         os.Getenv("GRPC_TLS_KEY_FILE"),
 	}
 }
 

@@ -2,13 +2,12 @@ package main
 
 import (
 	"context"
-	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/go-co-op/gocron/v2"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/xerdin442/wayfare/services/trip/internal/infra/events"
@@ -21,6 +20,7 @@ import (
 	"github.com/xerdin442/wayfare/shared/metrics"
 	"github.com/xerdin442/wayfare/shared/storage"
 	"github.com/xerdin442/wayfare/shared/tracing"
+	"github.com/xerdin442/wayfare/shared/util"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -44,7 +44,11 @@ func main() {
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to initialize tracer")
 	}
-	defer traceShutdown(ctx)
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		traceShutdown(shutdownCtx)
+	}()
 
 	// Initialize metrics
 	metricsCfg := &metrics.MetricConfig{
@@ -55,7 +59,11 @@ func main() {
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to initialize metrics")
 	}
-	defer metricsShutdown(ctx)
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		metricsShutdown(shutdownCtx)
+	}()
 
 	// Initialize logger
 	zerolog.SetGlobalLevel(zerolog.InfoLevel)
@@ -90,7 +98,11 @@ func main() {
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to initialize job scheduler")
 	}
-	defer sh.ShutdownWithContext(ctx)
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		sh.ShutdownWithContext(shutdownCtx)
+	}()
 
 	// Register cron jobs
 	_, err = sh.NewJob(
@@ -110,7 +122,7 @@ func main() {
 
 	g.Go(func() error {
 		log.Info().Msg("Starting event worker...")
-		return w.Start()
+		return w.Start(ctx)
 	})
 
 	g.Go(func() error {
@@ -121,15 +133,21 @@ func main() {
 
 	g.Go(func() error {
 		log.Info().Msg("Starting metrics server...")
-
-		// Background HTTP server to expose metrics
-		http.Handle("/metrics", promhttp.Handler())
-		return http.ListenAndServe(":2112", nil)
+		return metrics.Serve(ctx, ":2112")
 	})
 
+	tlsOpts, err := util.ServerOptions(env.Environment, util.TLSConfig{
+		CertFile: env.GrpcTLSCertFile,
+		KeyFile:  env.GrpcTLSKeyFile,
+	})
+	if err != nil {
+		log.Fatal().Err(err).Msg("Failed to configure gRPC TLS")
+	}
+
+	srv := server.New(tlsOpts...)
+
 	g.Go(func() error {
-		srv := server.New()
-		return srv.Start(svc, env.ServicePort)
+		return srv.Start(ctx, svc, env.ServicePort)
 	})
 
 	if err := g.Wait(); err != nil {

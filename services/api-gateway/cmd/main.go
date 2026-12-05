@@ -2,13 +2,12 @@ package main
 
 import (
 	"context"
-	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/xerdin442/wayfare/services/api-gateway/internal/api/base"
@@ -21,6 +20,7 @@ import (
 	"github.com/xerdin442/wayfare/shared/metrics"
 	"github.com/xerdin442/wayfare/shared/storage"
 	"github.com/xerdin442/wayfare/shared/tracing"
+	"github.com/xerdin442/wayfare/shared/util"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -50,7 +50,11 @@ func main() {
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to initialize tracer")
 	}
-	defer traceShutdown(ctx)
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		traceShutdown(shutdownCtx)
+	}()
 
 	// Initialize metrics
 	metricsShutdown, err := metrics.InitMetrics(ctx, &metrics.MetricConfig{
@@ -60,7 +64,11 @@ func main() {
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to initialize metrics")
 	}
-	defer metricsShutdown(ctx)
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		metricsShutdown(shutdownCtx)
+	}()
 
 	// Initialize analytics
 	conn, err := analytics.SetupProvider(ctx, &analytics.AnalyticsConfig{
@@ -86,7 +94,9 @@ func main() {
 	rmq := messaging.NewRabbitMQ(env.AmqpUri)
 	defer rmq.Close()
 
-	grpcClients := client.NewRegistry(env.ServicePort, env.Environment == "development")
+	grpcClients := client.NewRegistry(env.ServicePort, env.Environment, util.TLSConfig{
+		CAFile: env.GrpcTLSCAFile,
+	})
 	defer grpcClients.Close()
 
 	baseCfg := &base.Config{
@@ -120,24 +130,27 @@ func main() {
 
 	g.Go(func() error {
 		log.Info().Msg("Starting gateway event worker...")
-		return w1.Start()
+		return w1.Start(ctx)
+	})
+
+	g.Go(func() error {
+		log.Info().Msg("Starting websocket push subscriber...")
+		return gatewayHandler.StartPushSubscriber(ctx)
 	})
 
 	g.Go(func() error {
 		log.Info().Msg("Starting analytics event worker...")
-		return w2.Start()
+		return w2.Start(ctx)
 	})
 
 	g.Go(func() error {
 		log.Info().Msg("Starting metrics server...")
-
-		http.Handle("/metrics", promhttp.Handler())
-		return http.ListenAndServe(":2112", nil)
+		return metrics.Serve(ctx, ":2112")
 	})
 
 	g.Go(func() error {
 		log.Info().Msg("Starting API gateway...")
-		return app.serve()
+		return app.serve(ctx)
 	})
 
 	if err := g.Wait(); err != nil {

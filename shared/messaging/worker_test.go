@@ -17,7 +17,7 @@ func (s *stubBus) PublishMessage(context.Context, AmqpExchange, AmqpEvent, AmqpM
 	return nil
 }
 
-func (s *stubBus) ConsumeMessages(queueName AmqpQueue, handler func(context.Context, amqp.Delivery) error) error {
+func (s *stubBus) ConsumeMessages(ctx context.Context, queueName AmqpQueue, handler func(context.Context, amqp.Delivery) error) error {
 	s.queueName = queueName
 	s.handler = handler
 	return nil
@@ -39,7 +39,7 @@ func TestEventWorkerInvokesRegisteredHandler(t *testing.T) {
 		return nil
 	}, TripEventCreated)
 
-	if err := worker.Start(); err != nil {
+	if err := worker.Start(context.Background()); err != nil {
 		t.Fatalf("expected worker to start cleanly, got %v", err)
 	}
 
@@ -61,7 +61,7 @@ func TestEventWorkerReturnsErrorForUnhandledEvent(t *testing.T) {
 	worker := NewEventWorker(bus, TripUpdateQueue)
 	worker.RegisterHandler(func(context.Context, AmqpDeliveryPayload) error { return nil }, TripEventCreated)
 
-	if err := worker.Start(); err != nil {
+	if err := worker.Start(context.Background()); err != nil {
 		t.Fatalf("expected worker to start cleanly, got %v", err)
 	}
 

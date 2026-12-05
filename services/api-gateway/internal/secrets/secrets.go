@@ -28,6 +28,7 @@ type Secrets struct {
 	ClickHouseUsername     string
 	ClickHousePassword     string
 	TrustedProxies         []string
+	GrpcTLSCAFile          string
 }
 
 func Load() *Secrets {
@@ -50,6 +51,7 @@ func Load() *Secrets {
 		ClickHouseUsername:     getStr("ROOT_USERNAME"),
 		ClickHousePassword:     getStr("ROOT_PASSWORD"),
 		TrustedProxies:         getList("TRUSTED_PROXIES"),
+		GrpcTLSCAFile:          os.Getenv("GRPC_TLS_CA_FILE"),
 	}
 }
 

@@ -23,7 +23,7 @@ type AmqpEventHandler func(ctx context.Context, p AmqpDeliveryPayload) error
 
 type MessageBus interface {
 	PublishMessage(ctx context.Context, exchange AmqpExchange, routingKey AmqpEvent, msg AmqpMessage) error
-	ConsumeMessages(queueName AmqpQueue, handler func(context.Context, amqp.Delivery) error) error
+	ConsumeMessages(ctx context.Context, queueName AmqpQueue, handler func(context.Context, amqp.Delivery) error) error
 }
 
 type AmqpExchange string

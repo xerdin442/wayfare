@@ -13,6 +13,8 @@ type Secrets struct {
 	Environment            string
 	MongoUri               string
 	TraceCollectorEndpoint string
+	GrpcTLSCertFile        string
+	GrpcTLSKeyFile         string
 }
 
 func Load() *Secrets {
@@ -21,6 +23,8 @@ func Load() *Secrets {
 		Environment:            getStr("ENVIRONMENT"),
 		MongoUri:               getStr("MONGO_URI"),
 		TraceCollectorEndpoint: getStr("TRACE_COLLECTOR_ENDPOINT"),
+		GrpcTLSCertFile:        os.Getenv("GRPC_TLS_CERT_FILE"),
+		GrpcTLSKeyFile:         os.Getenv("GRPC_TLS_KEY_FILE"),
 	}
 }
 

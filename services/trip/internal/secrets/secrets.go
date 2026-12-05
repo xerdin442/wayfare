@@ -16,6 +16,8 @@ type Secrets struct {
 	AmqpUri                string
 	TraceCollectorEndpoint string
 	OpenweatherApiKey      string
+	GrpcTLSCertFile        string
+	GrpcTLSKeyFile         string
 }
 
 func Load() *Secrets {
@@ -27,6 +29,8 @@ func Load() *Secrets {
 		AmqpUri:                getStr("AMQP_URI"),
 		TraceCollectorEndpoint: getStr("TRACE_COLLECTOR_ENDPOINT"),
 		OpenweatherApiKey:      getStr("OPENWEATHER_API_KEY"),
+		GrpcTLSCertFile:        os.Getenv("GRPC_TLS_CERT_FILE"),
+		GrpcTLSKeyFile:         os.Getenv("GRPC_TLS_KEY_FILE"),
 	}
 }
 

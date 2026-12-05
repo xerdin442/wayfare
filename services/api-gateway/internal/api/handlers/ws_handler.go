@@ -119,6 +119,15 @@ func (h *RouteHandler) serveConnection(c *gin.Context, actions map[string]wsActi
 		previous.Close(ws.CloseReplaced, "replaced by a newer connection")
 	}
 
+	// Record that the user is online, so pushes can be routed to this replica
+	if err := ws.SetPresence(ctx, h.cfg.Cache, userId, client.ID); err != nil {
+		logger.Error().Err(err).Msg("Failed to record websocket presence")
+	}
+
+	presenceCtx, stopPresence := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopPresence()
+	go h.keepPresence(presenceCtx, userId, client.ID)
+
 	// The socket lives no longer than the token that authorised it, so a logged-out or
 	// expired session can't keep receiving events. Clients reconnect with a fresh token.
 	expiry := time.AfterFunc(time.Until(tokenExp), func() {
@@ -139,8 +148,11 @@ func (h *RouteHandler) serveConnection(c *gin.Context, actions map[string]wsActi
 		client.Close(websocket.CloseNormalClosure, "")
 
 		// A replaced connection should not mark a driver offline; its replacement is still connected
-		if h.cfg.Connections.Unregister(client) && role == types.RoleDriver {
-			h.updateDriverStatus(context.WithoutCancel(ctx), userId, types.DriverStatusOffline)
+		if h.cfg.Connections.Unregister(client) {
+			h.clearPresence(userId, client.ID)
+			if role == types.RoleDriver {
+				h.updateDriverStatus(context.WithoutCancel(ctx), userId, types.DriverStatusOffline)
+			}
 		}
 	}()
 
@@ -257,6 +269,38 @@ func (h *RouteHandler) updateDriverStatus(ctx context.Context, driverId string, 
 		DriverStatus: status,
 	}); err != nil {
 		logger.Error().Err(err).Str("driver_id", driverId).Msg("Failed to publish driver status analytics")
+	}
+}
+
+// keepPresence refreshes the user's presence key until the connection closes, so
+// the key expires shortly after a replica dies without cleaning up.
+func (h *RouteHandler) keepPresence(ctx context.Context, userId, clientID string) {
+	ticker := time.NewTicker(ws.PresenceRefreshInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			refreshCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			err := ws.RefreshPresence(refreshCtx, h.cfg.Cache, userId, clientID)
+			cancel()
+			if err != nil {
+				log.Error().Err(err).Str("user_id", userId).Msg("Failed to refresh websocket presence")
+			}
+		}
+	}
+}
+
+// clearPresence removes the presence key only if this connection still owns it,
+// so a replaced or stale connection can't make a connected user look offline.
+func (h *RouteHandler) clearPresence(userId, clientID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	if err := ws.ClearPresence(ctx, h.cfg.Cache, userId, clientID); err != nil {
+		log.Error().Err(err).Str("user_id", userId).Msg("Failed to clear websocket presence")
 	}
 }
 

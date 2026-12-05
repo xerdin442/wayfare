@@ -5,15 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
 	"github.com/rs/zerolog/log"
 )
 
-func (app *application) serve() error {
+func (app *application) serve(ctx context.Context) error {
 	server := &http.Server{
 		Addr:         fmt.Sprintf(":%d", app.port),
 		Handler:      app.routes(),
@@ -22,19 +19,17 @@ func (app *application) serve() error {
 		WriteTimeout: 30 * time.Second,
 	}
 
-	shutdownError := make(chan error)
+	shutdownError := make(chan error, 1)
 
+	// Shut down when the root context is cancelled, rather than installing a second signal handler
 	go func() {
-		quit := make(chan os.Signal, 1)
-		signal.Notify(quit, os.Interrupt, syscall.SIGINT, syscall.SIGTERM)
-		sig := <-quit
+		<-ctx.Done()
+		log.Info().Msg("Shutting down server...")
 
-		log.Info().Str("signal", sig.String()).Msg("Shutting down server...")
-
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
-		shutdownError <- server.Shutdown(ctx)
+		shutdownError <- server.Shutdown(shutdownCtx)
 	}()
 
 	log.Info().Msgf("Starting API Gateway on port %d...", app.port)
