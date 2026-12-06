@@ -3,6 +3,8 @@ package repo
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"time"
 
 	"github.com/paulmach/orb"
@@ -16,6 +18,14 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
+var ongoingTripStatuses = []types.TripStatus{
+	types.TripStatusMatched,
+	types.TripStatusActive,
+	types.TripStatusAwaitingPayment,
+}
+
+var activeTripStatuses = append([]types.TripStatus{types.TripStatusSearching}, ongoingTripStatuses...)
+
 type TripRepository struct {
 	regionColl   *mongo.Collection
 	pricingColl  *mongo.Collection
@@ -24,11 +34,14 @@ type TripRepository struct {
 }
 
 type TripUpdateData struct {
-	DriverID     string
-	NewStatus    types.TripStatus
+	DriverID  string
+	NewStatus types.TripStatus
+	// AllowedFrom limits the update to trips currently in one of these statuses.
+	// An empty list skips the status guard.
+	AllowedFrom  []types.TripStatus
 	StartedAt    time.Time
 	EndedAt      time.Time
-	Rating       int64
+	Rating       int32
 	RiderComment string
 	DriverTip    int64
 }
@@ -183,10 +196,25 @@ func (r *TripRepository) CreateTrip(ctx context.Context, fareId, userId string) 
 		return nil, err
 	}
 
-	var rideFare models.RideFareModel
-	err = r.rideFareColl.FindOne(ctx, bson.M{
-		"_id":     fareIdHex,
+	// Reject a second live trip before consuming the fare.
+	activeTrips, err := r.tripColl.CountDocuments(ctx, bson.M{
 		"user_id": userIdHex,
+		"status":  bson.M{"$in": activeTripStatuses},
+	}, options.Count().SetLimit(1))
+	if err != nil {
+		log.Error().Err(err).Str("collection", "trips").Msg("Database count error")
+		return nil, err
+	}
+	if activeTrips > 0 {
+		return nil, util.ErrTripInProgress
+	}
+
+	// Consume the fare atomically, so one preview can't start more than one trip.
+	var rideFare models.RideFareModel
+	err = r.rideFareColl.FindOneAndDelete(ctx, bson.M{
+		"_id":        fareIdHex,
+		"user_id":    userIdHex,
+		"expires_at": bson.M{"$gt": time.Now()},
 	}).Decode(&rideFare)
 
 	if err != nil {
@@ -220,6 +248,9 @@ func (r *TripRepository) CreateTrip(ctx context.Context, fareId, userId string) 
 	}
 
 	if _, err = r.tripColl.InsertOne(ctx, trip); err != nil {
+		if mongo.IsDuplicateKeyError(err) {
+			return nil, util.ErrTripInProgress
+		}
 		log.Error().Err(err).Str("collection", "trips").Msg("Database insert error")
 		return nil, err
 	}
@@ -227,11 +258,11 @@ func (r *TripRepository) CreateTrip(ctx context.Context, fareId, userId string) 
 	return trip, nil
 }
 
-func (r *TripRepository) UpdateTrip(ctx context.Context, tripId string, data *TripUpdateData) (*models.TripModel, error) {
+func (r *TripRepository) UpdateTrip(ctx context.Context, tripId string, data *TripUpdateData) (*models.TripModel, bool, error) {
 	tripIdHex, err := bson.ObjectIDFromHex(tripId)
 	if err != nil {
 		log.Error().Err(err).Str("id", tripId).Msg("Invalid trip ID")
-		return nil, err
+		return nil, false, err
 	}
 
 	updateData := bson.M{
@@ -242,7 +273,7 @@ func (r *TripRepository) UpdateTrip(ctx context.Context, tripId string, data *Tr
 		driverIdHex, err := bson.ObjectIDFromHex(data.DriverID)
 		if err != nil {
 			log.Error().Err(err).Str("id", data.DriverID).Msg("Invalid driver ID")
-			return nil, err
+			return nil, false, err
 		}
 
 		updateData["driver_id"] = driverIdHex
@@ -271,12 +302,36 @@ func (r *TripRepository) UpdateTrip(ctx context.Context, tripId string, data *Tr
 		"$set": updateData,
 	}
 
-	if _, err := r.tripColl.UpdateOne(ctx, bson.M{"_id": tripIdHex}, update); err != nil {
-		log.Error().Err(err).Str("collection", "trips").Msg("Database update error")
-		return nil, err
+	filter := bson.M{"_id": tripIdHex}
+	if len(data.AllowedFrom) > 0 {
+		filter["status"] = bson.M{"$in": data.AllowedFrom}
 	}
 
-	return r.GetTripByID(ctx, tripId)
+	res, err := r.tripColl.UpdateOne(ctx, filter, update)
+	if err != nil {
+		log.Error().Err(err).Str("collection", "trips").Msg("Database update error")
+		return nil, false, err
+	}
+
+	trip, err := r.GetTripByID(ctx, tripId)
+	if err != nil {
+		return nil, false, err
+	}
+
+	if res.MatchedCount == 0 {
+		// The trip is already in the target state, so this event was processed before.
+		if data.NewStatus != "" && trip.Status == data.NewStatus {
+			return trip, false, nil
+		}
+		// Another event won the race but left the trip in an allowed state.
+		if slices.Contains(data.AllowedFrom, trip.Status) {
+			return trip, false, nil
+		}
+
+		return trip, false, fmt.Errorf("%w: cannot move trip from %s", util.ErrInvalidTripTransition, trip.Status)
+	}
+
+	return trip, true, nil
 }
 
 func (r *TripRepository) UpdateDriverRatingAndTier(ctx context.Context) error {
@@ -288,51 +343,68 @@ func (r *TripRepository) UpdateDriverRatingAndTier(ctx context.Context) error {
 	// S = Sum of ratings
 	// N = Number of ratings
 
-	const GlobalMean = 3.0
-	const ConfidenceValue = 7.0
+	const globalMean = 3.0
+	const confidenceValue = 7.0
 
 	pipeline := mongo.Pipeline{
-		// Match trips that have a valid rating
-		{{Key: "$match", Value: bson.M{"rating": bson.M{"$gt": 0}}}},
+		// Only completed trips count towards a rating or a tier.
+		{{Key: "$match", Value: bson.M{"status": types.TripStatusCompleted}}},
 
-		// Group ratings within the past year and calculate Bayesian values
 		{{Key: "$group", Value: bson.M{
-			"_id": "$driver_id",
-			"numOfTrips": bson.M{
+			"_id":         "$driver_id",
+			"lifetimeAvg": bson.M{"$avg": "$rating"},
+			"completedTrips": bson.M{
 				"$sum": bson.M{
-					"$cond": bson.A{bson.M{"$gt": bson.A{"$created_at", oneYearAgo}}, 1, 0},
+					"$cond": bson.A{bson.M{"$gte": bson.A{"$created_at", oneYearAgo}}, 1, 0},
+				},
+			},
+			"numOfRatedTrips": bson.M{
+				"$sum": bson.M{
+					"$cond": bson.A{
+						bson.M{"$and": bson.A{
+							bson.M{"$gte": bson.A{"$created_at", oneYearAgo}},
+							bson.M{"$gt": bson.A{"$rating", 0}},
+						}},
+						1, 0,
+					},
 				},
 			},
 			"sumOfRatings": bson.M{
 				"$sum": bson.M{
-					"$cond": bson.A{bson.M{"$gt": bson.A{"$created_at", oneYearAgo}}, "$rating", 0},
+					"$cond": bson.A{
+						bson.M{"$and": bson.A{
+							bson.M{"$gte": bson.A{"$created_at", oneYearAgo}},
+							bson.M{"$gt": bson.A{"$rating", 0}},
+						}},
+						"$rating", 0,
+					},
 				},
 			},
-			"lifetimeAvg": bson.M{"$avg": "$rating"},
 		}}},
 
-		// Project final ratings using Bayesian formula
+		// Project final ratings using the Bayesian formula, with the prior applied
+		// when a driver has completed trips but hasn't been rated yet.
 		{{Key: "$project", Value: bson.M{
-			"lifetime_rating_avg": "$lifetimeAvg",
+			"lifetime_rating_avg": bson.M{"$ifNull": bson.A{"$lifetimeAvg", 0.0}},
 			"current_rating": bson.M{
 				"$cond": bson.A{
-					bson.M{"$eq": bson.A{"$numOfTrips", 0}},
-					GlobalMean,
+					bson.M{"$eq": bson.A{"$numOfRatedTrips", 0}},
+					globalMean,
 					bson.M{
 						"$divide": bson.A{
-							bson.M{"$add": bson.A{bson.M{"$multiply": bson.A{ConfidenceValue, GlobalMean}}, "$sumOfRatings"}},
-							bson.M{"$add": bson.A{ConfidenceValue, "$numOfTrips"}},
+							bson.M{"$add": bson.A{bson.M{"$multiply": bson.A{confidenceValue, globalMean}}, "$sumOfRatings"}},
+							bson.M{"$add": bson.A{confidenceValue, "$numOfRatedTrips"}},
 						},
 					},
 				},
 			},
 			"tier": bson.M{
 				"$cond": bson.A{
-					bson.M{"$gte": bson.A{"$numOfTrips", 1000}},
+					bson.M{"$gte": bson.A{"$completedTrips", 1000}},
 					types.TierGold,
 					bson.M{
 						"$cond": bson.A{
-							bson.M{"$gte": bson.A{"$numOfTrips", 300}},
+							bson.M{"$gte": bson.A{"$completedTrips", 300}},
 							types.TierSilver,
 							types.TierBronze,
 						},
@@ -360,19 +432,13 @@ func (r *TripRepository) UpdateDriverRatingAndTier(ctx context.Context) error {
 	return cursor.Close(ctx)
 }
 
-func (r *TripRepository) GetActiveTripRequests(ctx context.Context, pickupCoords orb.Point) (int64, error) {
-	const maxDistanceMeters = 5000
-	const earthRadiusMeters = 6378137 // WGS84 mean radius for earth
+func activeTripRequestsFilter(pickupCoords orb.Point) bson.M {
+	const maxDistanceMeters = 5000.0
+	const earthRadiusMeters = 6378137.0 // WGS84 mean radius for earth
 
-	filter := bson.M{
-		"status": bson.M{
-			"$in": []types.TripStatus{
-				types.TripStatusMatched,
-				types.TripStatusActive,
-				types.TripStatusAwaitingPayment,
-			},
-		},
-		"route.pickup.coordinates": bson.M{
+	return bson.M{
+		"status": bson.M{"$in": ongoingTripStatuses},
+		"route.pickup": bson.M{
 			"$geoWithin": bson.M{
 				"$centerSphere": []any{
 					[]float64{pickupCoords.Lon(), pickupCoords.Lat()},
@@ -381,14 +447,36 @@ func (r *TripRepository) GetActiveTripRequests(ctx context.Context, pickupCoords
 			},
 		},
 	}
+}
 
-	count, err := r.tripColl.CountDocuments(ctx, filter)
+func (r *TripRepository) GetActiveTripRequests(ctx context.Context, pickupCoords orb.Point) (int64, error) {
+	count, err := r.tripColl.CountDocuments(ctx, activeTripRequestsFilter(pickupCoords))
 	if err != nil {
 		log.Error().Err(err).Str("collection", "trips").Msg("Database count error")
 		return 0, err
 	}
 
 	return count, nil
+}
+
+func (r *TripRepository) GetStaleSearchingTrips(ctx context.Context, timeAgo time.Time) ([]*models.TripModel, error) {
+	cursor, err := r.tripColl.Find(ctx, bson.M{
+		"status":     types.TripStatusSearching,
+		"created_at": bson.M{"$lt": timeAgo},
+	}, options.Find().SetLimit(100))
+	if err != nil {
+		log.Error().Err(err).Str("collection", "trips").Msg("Database query error")
+		return nil, err
+	}
+	defer cursor.Close(ctx)
+
+	var trips []*models.TripModel
+	if err := cursor.All(ctx, &trips); err != nil {
+		log.Error().Err(err).Msg("Failed to decode stale trips")
+		return nil, err
+	}
+
+	return trips, nil
 }
 
 func (r *TripRepository) GetLastUnratedTrip(ctx context.Context, userId string) (*models.TripModel, error) {

@@ -3,10 +3,12 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"time"
+	_ "time/tzdata" // embed the timezone database for minimal container images
 
 	"github.com/paulmach/orb"
 	"github.com/redis/go-redis/v9"
@@ -38,7 +40,7 @@ type tripRepository interface {
 }
 
 type tripCache interface {
-	Scan(ctx context.Context, cursor uint64, match string, count int64) *redis.ScanCmd
+	GeoSearch(ctx context.Context, key string, query *redis.GeoSearchQuery) *redis.StringSliceCmd
 }
 
 type TripService struct {
@@ -62,7 +64,7 @@ func NewTripService(r tripRepository, q messaging.MessageBus, c tripCache, s *se
 
 func (s *TripService) getTripRoute(pickup, destination *pb.Coordinate) (*contracts.OsrmApiResponse, error) {
 	url := fmt.Sprintf(
-		"http://router.project-osrm.org/route/v1/driving/%f,%f;%f,%f?overview=full&geometries=geojson",
+		"https://router.project-osrm.org/route/v1/driving/%f,%f;%f,%f?overview=full&geometries=geojson",
 		pickup.Longitude, pickup.Latitude,
 		destination.Longitude, destination.Latitude,
 	)
@@ -130,7 +132,12 @@ func (s *TripService) checkWeatherConditions(pickupCoords orb.Point) (float64, e
 		return 0, err
 	}
 
-	weatherId := openweatherResp.Weather[0].ID
+	weatherId := 0
+	if len(openweatherResp.Weather) > 0 {
+		weatherId = openweatherResp.Weather[0].ID
+	} else {
+		log.Warn().Msg("openweather response had no weather conditions, using no weather surge")
+	}
 	surgeFactor := 1.0
 
 	switch {
@@ -148,19 +155,30 @@ func (s *TripService) checkWeatherConditions(pickupCoords orb.Point) (float64, e
 }
 
 func (s *TripService) checkDemandAndSupply(ctx context.Context, pickupCoords orb.Point) (float64, error) {
-	activeDrivers := 0
-	iter := s.cache.Scan(ctx, 0, "*active_driver*", 100).Iterator()
-
-	for iter.Next(ctx) {
-		activeDrivers++
-	}
-	if err := iter.Err(); err != nil {
+	nearbyDrivers, err := s.cache.GeoSearch(ctx, "drivers_locations", &redis.GeoSearchQuery{
+		Longitude:  pickupCoords.Lon(),
+		Latitude:   pickupCoords.Lat(),
+		Radius:     5,
+		RadiusUnit: "km",
+		Sort:       "ASC",
+	}).Result()
+	if err != nil {
 		return 0, err
 	}
 
 	tripRequests, err := s.repo.GetActiveTripRequests(ctx, pickupCoords)
 	if err != nil {
 		return 0, err
+	}
+
+	activeDrivers := len(nearbyDrivers)
+	if activeDrivers == 0 {
+		// With no supply near the pickup, demand is effectively unbounded.
+		// Apply the maximum surge when there is actually demand.
+		if tripRequests > 0 {
+			return 1.8, nil
+		}
+		return 1.0, nil
 	}
 
 	ratio := float64(tripRequests) / float64(activeDrivers)
@@ -201,6 +219,13 @@ func (s *TripService) estimateRideFares(ctx context.Context, regionId string, ro
 
 	rideFares := make([]*pb.RideFare, 0, len(priceConfig))
 
+	location, err := time.LoadLocation("Africa/Lagos")
+	if err != nil {
+		log.Warn().Err(err).Msg("failed to load Africa/Lagos timezone, falling back to UTC")
+		location = time.UTC
+	}
+	hour := time.Now().In(location).Hour()
+
 	// Estimate ride fare per package
 	for _, cfg := range priceConfig {
 		distanceCost := int64(distKm * float64(cfg.PerKm))
@@ -215,9 +240,6 @@ func (s *TripService) estimateRideFares(ctx context.Context, regionId string, ro
 		estimatedPrice = int64(float64(estimatedPrice) * surgeFactor)
 
 		// Check if trip is eligible for after hours fee
-		location, _ := time.LoadLocation("Africa/Lagos")
-		hour := time.Now().In(location).Hour()
-
 		if hour >= 0 && hour < 5 {
 			estimatedPrice += cfg.AfterHoursFee
 		}
@@ -234,6 +256,24 @@ func (s *TripService) estimateRideFares(ctx context.Context, regionId string, ro
 	}
 
 	return rideFares, nil
+}
+
+func validCoordinateRange(c *pb.Coordinate) bool {
+	if c == nil {
+		return false
+	}
+	if c.Latitude < -90 || c.Latitude > 90 {
+		return false
+	}
+	return c.Longitude >= -180 && c.Longitude <= 180
+}
+
+func validCoordinate(c *pb.Coordinate) bool {
+	if !validCoordinateRange(c) {
+		return false
+	}
+	// (0, 0) is valid on a map but never a real pickup or destination
+	return c.Latitude != 0 || c.Longitude != 0
 }
 
 func (s *TripService) GetTripDetails(ctx context.Context, req *pb.TripDetailsRequest) (*pb.TripDetailsResponse, error) {
@@ -260,6 +300,10 @@ func (s *TripService) GetTripDetails(ctx context.Context, req *pb.TripDetailsReq
 }
 
 func (s *TripService) PreviewTrip(ctx context.Context, req *pb.PreviewTripRequest) (*pb.PreviewTripResponse, error) {
+	if !validCoordinate(req.Pickup) || !validCoordinate(req.Destination) {
+		return nil, status.Error(codes.InvalidArgument, util.ErrInvalidCoordinates.Error())
+	}
+
 	// Check if the user rated their last trip
 	lastTrip, err := s.repo.GetLastUnratedTrip(ctx, req.UserId)
 	if err != nil {
@@ -267,6 +311,12 @@ func (s *TripService) PreviewTrip(ctx context.Context, req *pb.PreviewTripReques
 	}
 
 	if lastTrip != nil {
+		var pickupAddress, destinationAddress string
+		if len(lastTrip.Route.Addresses) >= 2 {
+			pickupAddress = lastTrip.Route.Addresses[0]
+			destinationAddress = lastTrip.Route.Addresses[1]
+		}
+
 		data, err := json.Marshal(contracts.WebsocketMessage{
 			Type: string(messaging.TripEventRatingRequired),
 			Data: contracts.TripRatingRequiredResponse{
@@ -274,12 +324,12 @@ func (s *TripService) PreviewTrip(ctx context.Context, req *pb.PreviewTripReques
 				Pickup: types.Coordinate{
 					Latitude:  lastTrip.Route.Pickup.Coordinates.Lat(),
 					Longitude: lastTrip.Route.Pickup.Coordinates.Lon(),
-					Address:   lastTrip.Route.Addresses[0],
+					Address:   pickupAddress,
 				},
 				Destination: types.Coordinate{
 					Latitude:  lastTrip.Route.Destination.Coordinates.Lat(),
 					Longitude: lastTrip.Route.Destination.Coordinates.Lon(),
-					Address:   lastTrip.Route.Addresses[1],
+					Address:   destinationAddress,
 				},
 				Date: lastTrip.CreatedAt,
 			},
@@ -304,22 +354,34 @@ func (s *TripService) PreviewTrip(ctx context.Context, req *pb.PreviewTripReques
 	pickupCoords := orb.Point{req.Pickup.Longitude, req.Pickup.Latitude}
 	destinationCoords := orb.Point{req.Destination.Longitude, req.Destination.Latitude}
 
+	// Resolve the region bounds from the pickup point
+	region, err := s.repo.GetRegionBounds(ctx, pickupCoords)
+	if err != nil {
+		if errors.Is(err, util.ErrUnsupportedLocation) {
+			return nil, status.Error(codes.FailedPrecondition, util.ErrUnsupportedLocation.Error())
+		}
+		return nil, status.Error(codes.Internal, "internal server error")
+	}
+	regionId := region.ID.Hex()
+
 	// Get trip route
 	route, err := s.getTripRoute(req.Pickup, req.Destination)
 	if err != nil {
 		return nil, status.Error(codes.Internal, "internal server error")
 	}
+	if len(route.Routes) == 0 {
+		log.Error().Msg("osrm returned no routes")
+		return nil, status.Error(codes.Internal, "internal server error")
+	}
+	routeProto := route.ToProto()
 
 	// Estimate ride fares
-	rideFares, err := s.estimateRideFares(ctx, req.RegionId, route.ToProto(), pickupCoords)
+	rideFares, err := s.estimateRideFares(ctx, regionId, routeProto, pickupCoords)
 	if err != nil {
 		return nil, status.Error(codes.Internal, "internal server error")
 	}
 
-	var polylineString string
-	if len(route.Routes) > 0 {
-		polylineString = string(polyline.EncodeCoords(route.Routes[0].Geometry.Coordinates))
-	}
+	polylineString := string(polyline.EncodeCoords(route.Routes[0].Geometry.Coordinates))
 
 	// Generate route details
 	routeDetails := models.RouteDetails{
@@ -332,13 +394,13 @@ func (s *TripService) PreviewTrip(ctx context.Context, req *pb.PreviewTripReques
 			Coordinates: destinationCoords,
 		},
 		Addresses: []string{req.Pickup.Address, req.Destination.Address},
-		Duration:  route.ToProto().Duration,
-		Distance:  route.ToProto().Distance,
+		Duration:  routeProto.Duration,
+		Distance:  routeProto.Distance,
 		Polyline:  polylineString,
 	}
 
 	// Store generated ride fares
-	if err := s.repo.StoreRideFares(ctx, rideFares, routeDetails, req.UserId, req.RegionId); err != nil {
+	if err := s.repo.StoreRideFares(ctx, rideFares, routeDetails, req.UserId, regionId); err != nil {
 		return nil, status.Error(codes.Internal, "internal server error")
 	}
 
@@ -351,10 +413,14 @@ func (s *TripService) StartTrip(ctx context.Context, req *pb.StartTripRequest) (
 	// Create new trip
 	trip, err := s.repo.CreateTrip(ctx, req.RideFareId, req.UserId)
 	if err != nil {
-		if err == util.ErrTripSessionExpired {
+		switch {
+		case errors.Is(err, util.ErrTripSessionExpired):
 			return nil, status.Error(codes.InvalidArgument, err.Error())
+		case errors.Is(err, util.ErrTripInProgress):
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		default:
+			return nil, status.Error(codes.Internal, "internal server error")
 		}
-		return nil, status.Error(codes.Internal, "internal server error")
 	}
 
 	// Find and assign available driver
@@ -430,6 +496,10 @@ func (s *TripService) GetTripHistory(ctx context.Context, req *pb.TripHistoryReq
 }
 
 func (s *TripService) GetRegionBounds(ctx context.Context, req *pb.RegionBoundsRequest) (*pb.RegionBoundsResponse, error) {
+	if !validCoordinateRange(req.Pickup) {
+		return nil, status.Error(codes.InvalidArgument, util.ErrInvalidCoordinates.Error())
+	}
+
 	pickupCoords := orb.Point{req.Pickup.Longitude, req.Pickup.Latitude}
 	region, err := s.repo.GetRegionBounds(ctx, pickupCoords)
 	if err != nil {

@@ -135,9 +135,8 @@ message AuthResponse {
 
 message PreviewTripRequest {
   string     user_id     = 1;
-  string     region_id   = 2;
-  Coordinate pickup      = 3;
-  Coordinate destination = 4;
+  Coordinate pickup      = 2;
+  Coordinate destination = 3;
 }
 
 message PreviewTripResponse {

@@ -3,6 +3,7 @@ package models
 import (
 	"context"
 
+	"github.com/xerdin442/wayfare/shared/types"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -300,8 +301,35 @@ func CreateTripsColelction(db *mongo.Database, name string) (*mongo.Collection, 
 		Keys: bson.D{{Key: "driver_id", Value: 1}},
 	}
 
+	// A rider can only have one trip in a live state at a time.
+	// Completed, aborted and cancelled trips fall out of the partial index.
+	activeTripIndex := mongo.IndexModel{
+		Keys: bson.D{{Key: "user_id", Value: 1}},
+		Options: options.Index().
+			SetName("unique_active_trip_per_user").
+			SetUnique(true).
+			SetPartialFilterExpression(bson.M{
+				"status": bson.M{"$in": []types.TripStatus{
+					types.TripStatusSearching,
+					types.TripStatusMatched,
+					types.TripStatusActive,
+					types.TripStatusAwaitingPayment,
+				}},
+			}),
+	}
+
+	// Supports the nightly rating aggregation and the stale-searching sweep.
+	statusIndex := mongo.IndexModel{
+		Keys: bson.D{
+			{Key: "status", Value: 1},
+			{Key: "created_at", Value: 1},
+			{Key: "driver_id", Value: 1},
+			{Key: "rating", Value: 1},
+		},
+	}
+
 	if _, err := collection.Indexes().CreateMany(ctx, []mongo.IndexModel{
-		pickupIndex, destinationIndex, userIndex, driverIndex,
+		pickupIndex, destinationIndex, userIndex, driverIndex, activeTripIndex, statusIndex,
 	}); err != nil {
 		return nil, err
 	}

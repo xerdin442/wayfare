@@ -70,7 +70,7 @@ func TestEventWorkerReturnsErrorForUnhandledEvent(t *testing.T) {
 		t.Fatal("expected unhandled event to return an error")
 	}
 
-	if got := err.Error(); got != fmt.Sprintf("No handler registered for %s event", TripEventDriverAssigned) {
+	if got := err.Error(); got != fmt.Sprintf("no handler registered for %s event", TripEventDriverAssigned) {
 		t.Fatalf("unexpected error %q", got)
 	}
 }

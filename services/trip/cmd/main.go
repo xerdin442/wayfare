@@ -78,7 +78,7 @@ func main() {
 	svc := service.NewTripService(repo, rmq, cache, env)
 
 	eventsHandler := events.NewTripEventsHandler(repo, rmq)
-	tasksHandler := tasks.NewTripTasksHandler(repo)
+	tasksHandler := tasks.NewTripTasksHandler(repo, rmq)
 
 	w := messaging.NewEventWorker(rmq, messaging.TripUpdateQueue)
 	w.RegisterHandler(
@@ -118,6 +118,17 @@ func main() {
 	)
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to register driver update job")
+	}
+
+	// Abort trips that have been searching for too long
+	_, err = sh.NewJob(
+		gocron.DurationJob(time.Minute),
+		gocron.NewTask(func() error {
+			return tasksHandler.AbortStaleTrips(ctx)
+		}),
+	)
+	if err != nil {
+		log.Fatal().Err(err).Msg("Failed to register stale trip job")
 	}
 
 	g.Go(func() error {

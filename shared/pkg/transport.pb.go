@@ -884,9 +884,8 @@ func (x *AuthResponse) GetUserId() string {
 type PreviewTripRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	UserId        string                 `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
-	RegionId      string                 `protobuf:"bytes,2,opt,name=region_id,json=regionId,proto3" json:"region_id,omitempty"`
-	Pickup        *Coordinate            `protobuf:"bytes,3,opt,name=pickup,proto3" json:"pickup,omitempty"`
-	Destination   *Coordinate            `protobuf:"bytes,4,opt,name=destination,proto3" json:"destination,omitempty"`
+	Pickup        *Coordinate            `protobuf:"bytes,2,opt,name=pickup,proto3" json:"pickup,omitempty"`
+	Destination   *Coordinate            `protobuf:"bytes,3,opt,name=destination,proto3" json:"destination,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -924,13 +923,6 @@ func (*PreviewTripRequest) Descriptor() ([]byte, []int) {
 func (x *PreviewTripRequest) GetUserId() string {
 	if x != nil {
 		return x.UserId
-	}
-	return ""
-}
-
-func (x *PreviewTripRequest) GetRegionId() string {
-	if x != nil {
-		return x.RegionId
 	}
 	return ""
 }
@@ -1285,12 +1277,11 @@ const file_transport_proto_rawDesc = "" +
 	"\x19EmailAvailabilityResponse\x12\x1c\n" +
 	"\tavailable\x18\x01 \x01(\bR\tavailable\"'\n" +
 	"\fAuthResponse\x12\x17\n" +
-	"\auser_id\x18\x01 \x01(\tR\x06userId\"\xae\x01\n" +
+	"\auser_id\x18\x01 \x01(\tR\x06userId\"\x91\x01\n" +
 	"\x12PreviewTripRequest\x12\x17\n" +
-	"\auser_id\x18\x01 \x01(\tR\x06userId\x12\x1b\n" +
-	"\tregion_id\x18\x02 \x01(\tR\bregionId\x12+\n" +
-	"\x06pickup\x18\x03 \x01(\v2\x13.wayfare.CoordinateR\x06pickup\x125\n" +
-	"\vdestination\x18\x04 \x01(\v2\x13.wayfare.CoordinateR\vdestination\"G\n" +
+	"\auser_id\x18\x01 \x01(\tR\x06userId\x12+\n" +
+	"\x06pickup\x18\x02 \x01(\v2\x13.wayfare.CoordinateR\x06pickup\x125\n" +
+	"\vdestination\x18\x03 \x01(\v2\x13.wayfare.CoordinateR\vdestination\"G\n" +
 	"\x13PreviewTripResponse\x120\n" +
 	"\n" +
 	"ride_fares\x18\x01 \x03(\v2\x11.wayfare.RideFareR\trideFares\"M\n" +

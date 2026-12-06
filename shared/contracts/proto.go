@@ -7,6 +7,10 @@ import (
 )
 
 func (o *OsrmApiResponse) ToProto() *pb.Route {
+	if o == nil || len(o.Routes) == 0 {
+		return nil
+	}
+
 	route := o.Routes[0]
 	geometry := route.Geometry.Coordinates
 	coordinates := make([]*pb.Coordinate, 0, len(geometry))
@@ -28,18 +32,24 @@ func (o *OsrmApiResponse) ToProto() *pb.Route {
 }
 
 func (r *PreviewTripRequest) ToProto() *pb.PreviewTripRequest {
-	return &pb.PreviewTripRequest{
-		Pickup: &pb.Coordinate{
+	request := &pb.PreviewTripRequest{}
+
+	if r.Pickup != nil {
+		request.Pickup = &pb.Coordinate{
 			Latitude:  r.Pickup.Latitude,
 			Longitude: r.Pickup.Longitude,
 			Address:   r.Pickup.Address,
-		},
-		Destination: &pb.Coordinate{
+		}
+	}
+	if r.Destination != nil {
+		request.Destination = &pb.Coordinate{
 			Latitude:  r.Destination.Latitude,
 			Longitude: r.Destination.Longitude,
 			Address:   r.Destination.Address,
-		},
+		}
 	}
+
+	return request
 }
 
 func MapPbRideFares(resp []*pb.RideFare) []types.RideFare {

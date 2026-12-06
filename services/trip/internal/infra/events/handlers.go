@@ -3,8 +3,10 @@ package events
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
+	"github.com/rs/zerolog/log"
 	"github.com/shopspring/decimal"
 	repo "github.com/xerdin442/wayfare/services/trip/internal/infra/repository"
 	"github.com/xerdin442/wayfare/shared/analytics"
@@ -12,6 +14,7 @@ import (
 	"github.com/xerdin442/wayfare/shared/messaging"
 	"github.com/xerdin442/wayfare/shared/models"
 	"github.com/xerdin442/wayfare/shared/types"
+	"github.com/xerdin442/wayfare/shared/util"
 )
 
 type TripEventsHandler struct {
@@ -29,116 +32,165 @@ func NewTripEventsHandler(r *repo.TripRepository, b messaging.MessageBus) *TripE
 func (h *TripEventsHandler) HandleTripUpdate(ctx context.Context, p messaging.AmqpDeliveryPayload) error {
 	var msg messaging.AmqpMessage
 	if err := json.Unmarshal(p.Body, &msg); err != nil {
-		return fmt.Errorf("Failed to unmarshal message from %s event: %v", p.RoutingKey, err)
+		return fmt.Errorf("failed to unmarshal message from %s event: %v", p.RoutingKey, err)
 	}
 
 	var payload messaging.TripUpdateQueuePayload
 	if err := json.Unmarshal(msg.Data, &payload); err != nil {
-		return fmt.Errorf("Failed to unmarshal payload from %s event: %v", p.RoutingKey, err)
+		return fmt.Errorf("failed to unmarshal payload from %s event: %v", p.RoutingKey, err)
 	}
 
-	var updatedStatus types.TripStatus
-	var driverStatus types.DriverStatus
-
-	switch messaging.AmqpEvent(p.RoutingKey) {
-	case messaging.TripEventNoDriversFound, messaging.TripCmdAborted:
-		updatedStatus = types.TripStatusAborted
-	case messaging.TripEventDriverAssigned:
-		updatedStatus = types.TripStatusMatched
-	case messaging.TripCmdStarted:
-		updatedStatus = types.TripStatusActive
-	case messaging.DriverCmdEndTrip:
-		updatedStatus = types.TripStatusAwaitingPayment
-	case messaging.TripCmdCancelled:
-		updatedStatus = types.TripStatusCancelled
-	case messaging.TripCmdCompleted, messaging.TripCmdRated:
-		updatedStatus = types.TripStatusCompleted
-	default:
-		return fmt.Errorf("Unknown event type received in trip update queue: %s", p.RoutingKey)
+	if payload.Rating < 0 || payload.Rating > 5 {
+		return fmt.Errorf("invalid rating %d for %s event", payload.Rating, p.RoutingKey)
 	}
 
-	updateData := &repo.TripUpdateData{
-		NewStatus:    updatedStatus,
-		DriverID:     payload.DriverID,
-		StartedAt:    payload.StartedAt,
-		EndedAt:      payload.EndedAt,
-		Rating:       payload.Rating,
-		RiderComment: payload.RiderComment,
-		DriverTip:    payload.DriverTip,
-	}
-	updatedTrip, err := h.repo.UpdateTrip(ctx, payload.TripID, updateData)
+	updateData, completed, err := buildTripUpdate(messaging.AmqpEvent(p.RoutingKey), &payload)
 	if err != nil {
 		return err
 	}
 
-	if updatedStatus == types.TripStatusCompleted {
+	updatedTrip, applied, err := h.repo.UpdateTrip(ctx, payload.TripID, updateData)
+	if err != nil {
+		if errors.Is(err, util.ErrInvalidTripTransition) {
+			// Duplicate or out-of-order events must not reopen a trip or credit twice.
+			log.Warn().Err(err).Str("trip_id", payload.TripID).Str("event", p.RoutingKey).Msg("ignoring invalid trip transition...")
+			return nil
+		}
+		return err
+	}
+
+	driverID := ""
+	if !updatedTrip.DriverID.IsZero() {
+		driverID = updatedTrip.DriverID.Hex()
+	}
+
+	// A duplicate or already-processed event has no side effects.
+	if !applied {
+		return nil
+	}
+
+	var driverStatus types.DriverStatus
+
+	// Only the update that actually completed the trip credits the driver.
+	if completed {
 		driverStatus = types.DriverStatusOnline
 
-		// Notify driver that the trip has ended
+		if driverID != "" {
+			driverUpdate := messaging.DriverUpdateQueuePayload{
+				DriverID:        driverID,
+				TripCountUpdate: true,
+				RideFare:        updatedTrip.RideFare,
+				Tip:             payload.DriverTip,
+				Status:          driverStatus,
+				TransactionFee:  payload.TransactionFee,
+			}
+			if payload.CashPayment {
+				driverUpdate.PendingReturnsUpdate = true
+			} else {
+				driverUpdate.BalanceUpdate = true
+			}
+
+			driverServiceData, err := json.Marshal(driverUpdate)
+			if err != nil {
+				return fmt.Errorf("failed to marshal driver_update queue payload: %v", err)
+			}
+
+			if err := h.bus.PublishMessage(
+				ctx,
+				messaging.ServicesExchange,
+				messaging.DriverCmdDetailsUpdate,
+				messaging.AmqpMessage{Data: driverServiceData},
+			); err != nil {
+				return fmt.Errorf("failed to publish driver update: %w", err)
+			}
+		} else {
+			log.Warn().Str("trip_id", payload.TripID).Msg("Completed trip has no driver to credit")
+		}
+
 		gatewayData, err := json.Marshal(contracts.WebsocketMessage{
 			Type: string(messaging.TripCmdCompleted),
 		})
 		if err != nil {
-			return fmt.Errorf("Failed to marshal websocket message")
+			return fmt.Errorf("failed to marshal websocket message: %v", err)
 		}
 
-		publishErr := h.bus.PublishMessage(
-			ctx,
-			messaging.GatewayExchange,
-			messaging.AmqpEvent(fmt.Sprintf("user.%s", updatedTrip.DriverID.Hex())),
-			messaging.AmqpMessage{Data: gatewayData},
-		)
-
-		// Update driver details
-		queuePayload := messaging.DriverUpdateQueuePayload{
-			DriverID:        payload.DriverID,
-			TripCountUpdate: true,
-			RideFare:        updatedTrip.RideFare,
-			Tip:             payload.DriverTip,
-			Status:          driverStatus,
-			TransactionFee:  payload.TransactionFee,
-		}
-		if payload.CashPayment {
-			queuePayload.PendingReturnsUpdate = true
-		} else {
-			queuePayload.BalanceUpdate = true
-		}
-
-		driverServiceData, err := json.Marshal(queuePayload)
-		if err != nil {
-			return fmt.Errorf("Failed to marshal driver_update queue payload: %v", err)
-		}
-
-		publishErr = h.bus.PublishMessage(
-			ctx,
-			messaging.ServicesExchange,
-			messaging.DriverCmdDetailsUpdate,
-			messaging.AmqpMessage{Data: driverServiceData},
-		)
-
-		if publishErr != nil {
-			return publishErr
+		if driverID != "" {
+			if err := h.bus.PublishMessage(
+				ctx,
+				messaging.GatewayExchange,
+				messaging.AmqpEvent(fmt.Sprintf("user.%s", driverID)),
+				messaging.AmqpMessage{Data: gatewayData},
+			); err != nil {
+				return fmt.Errorf("failed to notify driver of completion: %w", err)
+			}
 		}
 	}
 
 	// Update analytics
 	var actualDuration decimal.Decimal
-	if !payload.EndedAt.IsZero() && updatedTrip.StartedAt.Before(payload.EndedAt) {
+	if !payload.EndedAt.IsZero() && !updatedTrip.StartedAt.IsZero() && updatedTrip.StartedAt.Before(payload.EndedAt) {
 		actualDuration = decimal.NewFromFloat(payload.EndedAt.Sub(updatedTrip.StartedAt).Minutes())
 	}
 
 	tripEvent := &models.TripEventModel{
 		TripID:             payload.TripID,
-		DriverID:           payload.DriverID,
+		DriverID:           driverID,
 		DriverStatus:       driverStatus,
-		TripStatus:         updatedStatus,
+		TripStatus:         updatedTrip.Status,
 		Rating:             payload.Rating,
 		ActualDurationMins: actualDuration,
-		DriverTip:          decimal.NewFromInt(payload.DriverTip / 100),
+		DriverTip:          decimal.New(payload.DriverTip, -2),
 	}
 	if err := analytics.SendEvent(ctx, h.bus, tripEvent); err != nil {
 		return err
 	}
 
 	return nil
+}
+
+// buildTripUpdate turns an event into a status transition and the states it may
+// come from. Ratings are recorded without changing the trip's status.
+func buildTripUpdate(event messaging.AmqpEvent, payload *messaging.TripUpdateQueuePayload) (*repo.TripUpdateData, bool, error) {
+	base := &repo.TripUpdateData{
+		DriverTip:    payload.DriverTip,
+		RiderComment: payload.RiderComment,
+		Rating:       int32(payload.Rating),
+	}
+
+	switch event {
+	case messaging.TripEventNoDriversFound:
+		base.NewStatus = types.TripStatusAborted
+		base.AllowedFrom = []types.TripStatus{types.TripStatusSearching}
+	case messaging.TripCmdAborted:
+		base.NewStatus = types.TripStatusAborted
+		base.AllowedFrom = []types.TripStatus{types.TripStatusSearching, types.TripStatusMatched}
+	case messaging.TripEventDriverAssigned:
+		base.NewStatus = types.TripStatusMatched
+		base.AllowedFrom = []types.TripStatus{types.TripStatusSearching}
+		base.DriverID = payload.DriverID
+	case messaging.TripCmdStarted:
+		base.NewStatus = types.TripStatusActive
+		base.AllowedFrom = []types.TripStatus{types.TripStatusMatched}
+		base.StartedAt = payload.StartedAt
+	case messaging.DriverCmdEndTrip:
+		base.NewStatus = types.TripStatusAwaitingPayment
+		base.AllowedFrom = []types.TripStatus{types.TripStatusActive}
+		base.EndedAt = payload.EndedAt
+	case messaging.TripCmdCancelled:
+		base.NewStatus = types.TripStatusCancelled
+		base.AllowedFrom = []types.TripStatus{types.TripStatusSearching, types.TripStatusMatched}
+	case messaging.TripCmdCompleted:
+		base.NewStatus = types.TripStatusCompleted
+		base.AllowedFrom = []types.TripStatus{types.TripStatusAwaitingPayment}
+		return base, true, nil
+	case messaging.TripCmdRated:
+		if payload.Rating < 1 || payload.Rating > 5 {
+			return nil, false, fmt.Errorf("invalid rating %d for %s event", payload.Rating, event)
+		}
+		base.AllowedFrom = []types.TripStatus{types.TripStatusCompleted}
+	default:
+		return nil, false, fmt.Errorf("unknown event type received in trip update queue: %s", event)
+	}
+
+	return base, false, nil
 }

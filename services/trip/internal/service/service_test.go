@@ -63,11 +63,11 @@ func (s *tripRepoStub) GetRegionBounds(ctx context.Context, pickupCoords orb.Poi
 }
 
 type cacheStub struct {
-	scanFn func(ctx context.Context, cursor uint64, match string, count int64) *redis.ScanCmd
+	geoSearchFn func(ctx context.Context, key string, query *redis.GeoSearchQuery) *redis.StringSliceCmd
 }
 
-func (c *cacheStub) Scan(ctx context.Context, cursor uint64, match string, count int64) *redis.ScanCmd {
-	return c.scanFn(ctx, cursor, match, count)
+func (c *cacheStub) GeoSearch(ctx context.Context, key string, query *redis.GeoSearchQuery) *redis.StringSliceCmd {
+	return c.geoSearchFn(ctx, key, query)
 }
 
 type mockBus struct {
@@ -117,9 +117,9 @@ func buildTripService(repo *tripRepoStub, cache *cacheStub, bus *mockBus) *TripS
 func newTestCache(activeDriverKeys ...string) *cacheStub {
 	keys := activeDriverKeys
 	return &cacheStub{
-		scanFn: func(ctx context.Context, cursor uint64, match string, count int64) *redis.ScanCmd {
-			cmd := redis.NewScanCmd(ctx, nil, "scan", 0)
-			cmd.SetVal(keys, 0)
+		geoSearchFn: func(ctx context.Context, key string, query *redis.GeoSearchQuery) *redis.StringSliceCmd {
+			cmd := redis.NewStringSliceCmd(ctx, "geosearch")
+			cmd.SetVal(keys)
 			return cmd
 		},
 	}
@@ -529,7 +529,6 @@ func TestTripPreview_UnratedTrip(t *testing.T) {
 
 	_, err := svc.PreviewTrip(context.Background(), &pb.PreviewTripRequest{
 		UserId:      "rider-1",
-		RegionId:    "reg-1",
 		Pickup:      &pb.Coordinate{Longitude: 3.0, Latitude: 6.0},
 		Destination: &pb.Coordinate{Longitude: 4.0, Latitude: 7.0},
 	})
@@ -563,7 +562,6 @@ func TestTripPreview_GetLastUnratedTripError(t *testing.T) {
 
 	_, err := svc.PreviewTrip(context.Background(), &pb.PreviewTripRequest{
 		UserId:      "rider-1",
-		RegionId:    "reg-1",
 		Pickup:      &pb.Coordinate{Longitude: 3.0, Latitude: 6.0},
 		Destination: &pb.Coordinate{Longitude: 4.0, Latitude: 7.0},
 	})
@@ -585,12 +583,14 @@ func TestTripPreview_OsrmError(t *testing.T) {
 		getLastUnratedTripFn: func(ctx context.Context, userId string) (*models.TripModel, error) {
 			return nil, nil
 		},
+		getRegionBoundsFn: func(ctx context.Context, pickupCoords orb.Point) (*models.RegionModel, error) {
+			return &models.RegionModel{ID: bson.NewObjectID()}, nil
+		},
 	}, nil, nil)
 	svc.httpClient = &http.Client{Transport: &interceptRoundTripper{osrmURL: osrmSrv.URL}}
 
 	_, err := svc.PreviewTrip(context.Background(), &pb.PreviewTripRequest{
 		UserId:      "rider-1",
-		RegionId:    "reg-1",
 		Pickup:      &pb.Coordinate{Longitude: 3.0, Latitude: 6.0},
 		Destination: &pb.Coordinate{Longitude: 4.0, Latitude: 7.0},
 	})
@@ -619,14 +619,18 @@ func TestTripPreview_FullSuccess(t *testing.T) {
 
 	cache := newTestCache("active_driver:d1", "active_driver:d2")
 	pricing := makePricingModels()
+	region := &models.RegionModel{ID: bson.NewObjectID()}
 	storeCalled := false
 
 	svc := buildTripService(&tripRepoStub{
 		getLastUnratedTripFn: func(ctx context.Context, userId string) (*models.TripModel, error) {
 			return nil, nil
 		},
+		getRegionBoundsFn: func(ctx context.Context, pickupCoords orb.Point) (*models.RegionModel, error) {
+			return region, nil
+		},
 		getPricingPerRegionFn: func(ctx context.Context, regionId string) ([]*models.PricingModel, error) {
-			if regionId != "reg-1" {
+			if regionId != region.ID.Hex() {
 				t.Fatalf("unexpected region: %s", regionId)
 			}
 			return pricing, nil
@@ -636,6 +640,9 @@ func TestTripPreview_FullSuccess(t *testing.T) {
 		},
 		storeRideFaresFn: func(ctx context.Context, rideFares []*pb.RideFare, route models.RouteDetails, userId, regionId string) error {
 			storeCalled = true
+			if regionId != region.ID.Hex() {
+				t.Fatalf("expected resolved region, got %s", regionId)
+			}
 			if len(rideFares) != 2 {
 				t.Fatalf("expected 2 fare entries, got %d", len(rideFares))
 			}
@@ -646,7 +653,6 @@ func TestTripPreview_FullSuccess(t *testing.T) {
 
 	resp, err := svc.PreviewTrip(context.Background(), &pb.PreviewTripRequest{
 		UserId:      "rider-1",
-		RegionId:    "reg-1",
 		Pickup:      &pb.Coordinate{Longitude: 3.3792, Latitude: 6.5244},
 		Destination: &pb.Coordinate{Longitude: 3.4064, Latitude: 6.4654},
 	})
@@ -673,6 +679,9 @@ func TestTripPreview_PricingError(t *testing.T) {
 		getLastUnratedTripFn: func(ctx context.Context, userId string) (*models.TripModel, error) {
 			return nil, nil
 		},
+		getRegionBoundsFn: func(ctx context.Context, pickupCoords orb.Point) (*models.RegionModel, error) {
+			return &models.RegionModel{ID: bson.NewObjectID()}, nil
+		},
 		getPricingPerRegionFn: func(ctx context.Context, regionId string) ([]*models.PricingModel, error) {
 			return nil, fmt.Errorf("db error")
 		},
@@ -681,7 +690,6 @@ func TestTripPreview_PricingError(t *testing.T) {
 
 	_, err := svc.PreviewTrip(context.Background(), &pb.PreviewTripRequest{
 		UserId:      "rider-1",
-		RegionId:    "reg-1",
 		Pickup:      &pb.Coordinate{Longitude: 3.3792, Latitude: 6.5244},
 		Destination: &pb.Coordinate{Longitude: 3.4064, Latitude: 6.4654},
 	})
@@ -715,6 +723,9 @@ func TestTripPreview_StoreRideFaresError(t *testing.T) {
 		getLastUnratedTripFn: func(ctx context.Context, userId string) (*models.TripModel, error) {
 			return nil, nil
 		},
+		getRegionBoundsFn: func(ctx context.Context, pickupCoords orb.Point) (*models.RegionModel, error) {
+			return &models.RegionModel{ID: bson.NewObjectID()}, nil
+		},
 		getPricingPerRegionFn: func(ctx context.Context, regionId string) ([]*models.PricingModel, error) {
 			return pricing, nil
 		},
@@ -729,7 +740,6 @@ func TestTripPreview_StoreRideFaresError(t *testing.T) {
 
 	_, err := svc.PreviewTrip(context.Background(), &pb.PreviewTripRequest{
 		UserId:      "rider-1",
-		RegionId:    "reg-1",
 		Pickup:      &pb.Coordinate{Longitude: 3.3792, Latitude: 6.5244},
 		Destination: &pb.Coordinate{Longitude: 3.4064, Latitude: 6.4654},
 	})
@@ -774,5 +784,138 @@ func TestTripGetDetails_DriverID(t *testing.T) {
 				t.Fatalf("expected driver id %q, got %q", tc.want, resp.DriverId)
 			}
 		})
+	}
+}
+
+func TestTripPreview_InvalidCoordinates(t *testing.T) {
+	cases := map[string]struct {
+		pickup      *pb.Coordinate
+		destination *pb.Coordinate
+	}{
+		"null island":       {pickup: &pb.Coordinate{}, destination: &pb.Coordinate{Longitude: 4, Latitude: 7}},
+		"missing pickup":    {pickup: nil, destination: &pb.Coordinate{Longitude: 4, Latitude: 7}},
+		"missing dest":      {pickup: &pb.Coordinate{Longitude: 3, Latitude: 6}, destination: nil},
+		"latitude too high": {pickup: &pb.Coordinate{Longitude: 3, Latitude: 91}, destination: &pb.Coordinate{Longitude: 4, Latitude: 7}},
+		"longitude too low": {pickup: &pb.Coordinate{Longitude: -181, Latitude: 6}, destination: &pb.Coordinate{Longitude: 4, Latitude: 7}},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			svc := buildTripService(&tripRepoStub{}, nil, nil)
+			_, err := svc.PreviewTrip(context.Background(), &pb.PreviewTripRequest{
+				UserId:      "rider-1",
+				Pickup:      tc.pickup,
+				Destination: tc.destination,
+			})
+			if grpcCode(err) != codes.InvalidArgument {
+				t.Fatalf("expected InvalidArgument, got %v", grpcCode(err))
+			}
+		})
+	}
+}
+
+func TestCheckDemandAndSupply_NoDrivers(t *testing.T) {
+	cases := map[string]struct {
+		requests int64
+		want     float64
+	}{
+		"no demand":   {requests: 0, want: 1.0},
+		"with demand": {requests: 3, want: 1.8},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			svc := buildTripService(&tripRepoStub{
+				getActiveRequestsFn: func(ctx context.Context, pickupCoords orb.Point) (int64, error) {
+					return tc.requests, nil
+				},
+			}, newTestCache(), nil)
+
+			got, err := svc.checkDemandAndSupply(context.Background(), orb.Point{3.4, 6.5})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("expected surge %v, got %v", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestCheckDemandAndSupply_Ratio(t *testing.T) {
+	cases := map[string]struct {
+		requests int64
+		want     float64
+	}{
+		"plenty of supply": {requests: 1, want: 1.0},
+		"moderate":         {requests: 3, want: 1.2},
+		"high":             {requests: 6, want: 1.5},
+		"very high":        {requests: 10, want: 1.8},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			svc := buildTripService(&tripRepoStub{
+				getActiveRequestsFn: func(ctx context.Context, pickupCoords orb.Point) (int64, error) {
+					return tc.requests, nil
+				},
+			}, newTestCache("driver-1", "driver-2"), nil)
+
+			got, err := svc.checkDemandAndSupply(context.Background(), orb.Point{3.4, 6.5})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("expected surge %v, got %v", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestCheckWeatherConditions_NoWeather(t *testing.T) {
+	weatherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"weather":[]}`))
+	}))
+	defer weatherSrv.Close()
+
+	svc := buildTripService(&tripRepoStub{}, nil, nil)
+	svc.httpClient = &http.Client{Transport: &interceptRoundTripper{weatherURL: weatherSrv.URL}}
+
+	got, err := svc.checkWeatherConditions(orb.Point{3.4, 6.5})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got != 1.0 {
+		t.Fatalf("expected no weather surge, got %v", got)
+	}
+}
+
+func TestTripPreview_OsrmNoRoutes(t *testing.T) {
+	osrmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"routes":[]}`))
+	}))
+	defer osrmSrv.Close()
+
+	svc := buildTripService(&tripRepoStub{
+		getLastUnratedTripFn: func(ctx context.Context, userId string) (*models.TripModel, error) {
+			return nil, nil
+		},
+		getRegionBoundsFn: func(ctx context.Context, pickupCoords orb.Point) (*models.RegionModel, error) {
+			return &models.RegionModel{ID: bson.NewObjectID()}, nil
+		},
+	}, nil, nil)
+	svc.httpClient = &http.Client{Transport: &interceptRoundTripper{osrmURL: osrmSrv.URL}}
+
+	_, err := svc.PreviewTrip(context.Background(), &pb.PreviewTripRequest{
+		UserId:      "rider-1",
+		Pickup:      &pb.Coordinate{Longitude: 3.4, Latitude: 6.5},
+		Destination: &pb.Coordinate{Longitude: 4.0, Latitude: 7.0},
+	})
+	if grpcCode(err) != codes.Internal {
+		t.Fatalf("expected Internal, got %v", grpcCode(err))
 	}
 }

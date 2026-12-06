@@ -45,7 +45,6 @@ func (h *RouteHandler) HandleTripPreview(c *gin.Context) {
 
 	response, err := h.cfg.Clients.Trip.PreviewTrip(ctx, &pb.PreviewTripRequest{
 		UserId:      userID,
-		RegionId:    req.RegionId,
 		Pickup:      req.ToProto().Pickup,
 		Destination: req.ToProto().Destination,
 	})
@@ -57,7 +56,7 @@ func (h *RouteHandler) HandleTripPreview(c *gin.Context) {
 		st, ok := status.FromError(err)
 		if ok {
 			switch st.Code() {
-			case codes.FailedPrecondition:
+			case codes.FailedPrecondition, codes.InvalidArgument:
 				c.JSON(http.StatusBadRequest, gin.H{"message": st.Message()})
 			default:
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to request trip preview"})
@@ -116,6 +115,8 @@ func (h *RouteHandler) HandleStartTrip(c *gin.Context) {
 			switch st.Code() {
 			case codes.InvalidArgument:
 				c.JSON(http.StatusBadRequest, gin.H{"message": st.Message()})
+			case codes.FailedPrecondition:
+				c.JSON(http.StatusConflict, gin.H{"message": st.Message()})
 			default:
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "An error occured while starting the trip"})
 			}

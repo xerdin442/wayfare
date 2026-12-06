@@ -226,9 +226,9 @@ func (h *PaymentEventsHandler) HandleWebhook(ctx context.Context, p messaging.Am
 			TransactionRef:  webhook.Data.Reference,
 			PaymentProvider: payload.Provider,
 			PaymentStatus:   updatedStatus,
-			Amount:          decimal.NewFromInt(transaction.Amount / 100),
+			Amount:          decimal.New(transaction.Amount, -2),
 			TransactionType: transaction.Type,
-			TransactionFee:  decimal.NewFromInt(webhook.Data.ProcessingFee / 100),
+			TransactionFee:  decimal.New(webhook.Data.ProcessingFee, -2),
 		}
 
 	case types.ProviderFlutterwave:
@@ -378,7 +378,7 @@ func (h *PaymentEventsHandler) HandleCashPayment(ctx context.Context, p messagin
 		TransactionRef:  txnID,
 		PaymentProvider: "none",
 		PaymentStatus:   types.PaymentStatusSuccess,
-		Amount:          decimal.NewFromInt(payload.Amount / 100),
+		Amount:          decimal.New(payload.Amount, -2),
 		TransactionType: types.TransactionRideFare,
 	}
 	if err := analytics.SendEvent(ctx, h.bus, tripEvent); err != nil {
@@ -487,7 +487,7 @@ func (h *PaymentEventsHandler) HandleDriverPayout(ctx context.Context, p messagi
 				TransactionRef:  t.Reference,
 				PaymentProvider: types.ProviderPaystack,
 				PaymentStatus:   types.PaymentStatusAborted,
-				Amount:          decimal.NewFromInt(t.Amount / 100),
+				Amount:          decimal.New(t.Amount, -2),
 				TransactionType: types.TransactionPayout,
 			}
 			if err := analytics.SendEvent(ctx, h.bus, tripEvent); err != nil {
