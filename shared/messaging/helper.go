@@ -89,8 +89,14 @@ type PaymentWebhookPayload struct {
 	FlutterwaveWebhook *contracts.FlutterwaveWebhookPayload `json:"flutterwave_webhook,omitempty"`
 }
 
+type DriverPayout struct {
+	DriverID      string `json:"driver_id"`
+	RecipientCode string `json:"recipient_code"`
+	Amount        int64  `json:"amount"`
+}
+
 type DriverPayoutPayload struct {
-	Drivers []*models.DriverModel `json:"drivers"`
+	Drivers []DriverPayout `json:"drivers"`
 }
 
 type AnalyticsQueuePayload struct {

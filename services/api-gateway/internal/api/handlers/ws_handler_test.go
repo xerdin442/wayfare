@@ -309,6 +309,7 @@ func TestWebsocket_AcceptWithOfferAssignsTheAuthenticatedDriver(t *testing.T) {
 
 	offer, _ := json.Marshal(types.Trip{ID: testTripID, UserID: testRiderID})
 	env.redis.Set(contracts.TripOfferKey(testTripID, testDriverID), string(offer))
+	env.redis.Set(contracts.PendingTripOfferKey(testDriverID), testTripID)
 
 	conn := env.connect(t, testDriverID, types.RoleDriver)
 	send(t, conn, string(messaging.DriverCmdTripAccept), map[string]any{
@@ -330,6 +331,9 @@ func TestWebsocket_AcceptWithOfferAssignsTheAuthenticatedDriver(t *testing.T) {
 	}
 	if env.redis.Exists(contracts.TripOfferKey(testTripID, testDriverID)) {
 		t.Fatal("expected the offer to be consumed")
+	}
+	if env.redis.Exists(contracts.PendingTripOfferKey(testDriverID)) {
+		t.Fatal("expected the pending offer slot to be released")
 	}
 }
 

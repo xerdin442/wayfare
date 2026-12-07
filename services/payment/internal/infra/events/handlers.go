@@ -52,7 +52,7 @@ func (h *PaymentEventsHandler) sendTransactionStatus(ctx context.Context, userID
 		Type: string(event),
 	})
 	if err != nil {
-		return fmt.Errorf("Could not parse event queue payload: %v", err)
+		return fmt.Errorf("failed to parse gateway queue payload: %v", err)
 	}
 
 	if err := h.bus.PublishMessage(
@@ -61,7 +61,7 @@ func (h *PaymentEventsHandler) sendTransactionStatus(ctx context.Context, userID
 		messaging.AmqpEvent(fmt.Sprintf("user.%s", userID)),
 		messaging.AmqpMessage{Data: gatewayData},
 	); err != nil {
-		return fmt.Errorf("Failed to publish %s event: %v", event, err)
+		return fmt.Errorf("failed to publish %s event: %v", event, err)
 	}
 
 	return nil
@@ -125,17 +125,18 @@ func (h *PaymentEventsHandler) checkTransferRetries(ctx context.Context, recipie
 func (h *PaymentEventsHandler) HandleWebhook(ctx context.Context, p messaging.AmqpDeliveryPayload) error {
 	var msg messaging.AmqpMessage
 	if err := json.Unmarshal(p.Body, &msg); err != nil {
-		return fmt.Errorf("Failed to unmarshal message from %s event: %v", p.RoutingKey, err)
+		return fmt.Errorf("failed to unmarshal message from %s event: %v", p.RoutingKey, err)
 	}
 
 	var payload messaging.PaymentWebhookPayload
 	if err := json.Unmarshal(msg.Data, &payload); err != nil {
-		return fmt.Errorf("Failed to unmarshal payload from %s event: %v", p.RoutingKey, err)
+		return fmt.Errorf("failed to unmarshal payload from %s event: %v", p.RoutingKey, err)
 	}
 
 	var tripServicePayload *messaging.TripUpdateQueuePayload
 	var tripEvent *models.TripEventModel
 	var updatedStatus types.PaymentStatus
+	var returnsResetDriverID string
 
 	switch payload.Provider {
 	case types.ProviderPaystack:
@@ -143,8 +144,11 @@ func (h *PaymentEventsHandler) HandleWebhook(ctx context.Context, p messaging.Am
 		recipientCode := webhook.Data.Recipient.RecipientCode
 
 		var metadata contracts.PaymentMetadata
-		if err := json.Unmarshal([]byte(webhook.Data.Metadata), &metadata); err != nil {
-			return fmt.Errorf("Failed to unmarshal Paystack webhook metadata")
+		// Transfer events carry no metadata; only charge events need it.
+		if strings.HasPrefix(webhook.Event, "charge.") {
+			if err := json.Unmarshal([]byte(webhook.Data.Metadata), &metadata); err != nil {
+				return fmt.Errorf("failed to unmarshal Paystack webhook metadata")
+			}
 		}
 
 		transaction, err := h.repo.GetTransactionByID(ctx, webhook.Data.Reference)
@@ -169,7 +173,7 @@ func (h *PaymentEventsHandler) HandleWebhook(ctx context.Context, p messaging.Am
 						RecipientCode: recipientCode,
 					})
 					if err != nil {
-						return fmt.Errorf("Failed to marshal driver_update queue payload")
+						return fmt.Errorf("failed to marshal driver_update queue payload")
 					}
 
 					if err := h.bus.PublishMessage(
@@ -178,7 +182,7 @@ func (h *PaymentEventsHandler) HandleWebhook(ctx context.Context, p messaging.Am
 						messaging.DriverCmdDetailsUpdate,
 						messaging.AmqpMessage{Data: data},
 					); err != nil {
-						return fmt.Errorf("Failed to publish %s event", messaging.DriverCmdDetailsUpdate)
+						return fmt.Errorf("failed to publish %s event", messaging.DriverCmdDetailsUpdate)
 					}
 				}
 			case string(types.PaymentStatusFailed):
@@ -193,7 +197,7 @@ func (h *PaymentEventsHandler) HandleWebhook(ctx context.Context, p messaging.Am
 				}
 			}
 		} else {
-			return fmt.Errorf("Invalid Paystack webhook payload")
+			return fmt.Errorf("invalid Paystack webhook payload")
 		}
 
 		if err := h.repo.UpdateTransaction(
@@ -203,6 +207,12 @@ func (h *PaymentEventsHandler) HandleWebhook(ctx context.Context, p messaging.Am
 			types.ProviderPaystack,
 		); err != nil {
 			return err
+		}
+
+		if updatedStatus == types.PaymentStatusSuccess &&
+			transaction.Type == types.TransactionReturns &&
+			!transaction.DriverID.IsZero() {
+			returnsResetDriverID = transaction.DriverID.Hex()
 		}
 
 		if strings.HasPrefix(webhook.Event, "charge.") {
@@ -256,7 +266,7 @@ func (h *PaymentEventsHandler) HandleWebhook(ctx context.Context, p messaging.Am
 				updatedStatus = types.PaymentStatusFailed
 			}
 		} else {
-			return fmt.Errorf("Invalid Flutterwave webhook payload")
+			return fmt.Errorf("invalid Flutterwave webhook payload")
 		}
 
 		if err := h.repo.UpdateTransaction(
@@ -266,6 +276,12 @@ func (h *PaymentEventsHandler) HandleWebhook(ctx context.Context, p messaging.Am
 			types.ProviderFlutterwave,
 		); err != nil {
 			return err
+		}
+
+		if updatedStatus == types.PaymentStatusSuccess &&
+			transaction.Type == types.TransactionReturns &&
+			!transaction.DriverID.IsZero() {
+			returnsResetDriverID = transaction.DriverID.Hex()
 		}
 
 		// Send transaction status to rider
@@ -295,6 +311,26 @@ func (h *PaymentEventsHandler) HandleWebhook(ctx context.Context, p messaging.Am
 	default:
 		log.Warn().Str("provider", string(payload.Provider)).Msg("Webhook received from unknown payment provider")
 		return fmt.Errorf("Unknown payment provider: %s", payload.Provider)
+	}
+
+	// A successful returns payment clears the driver's outstanding balance.
+	if returnsResetDriverID != "" {
+		data, err := json.Marshal(messaging.DriverUpdateQueuePayload{
+			DriverID:                returnsResetDriverID,
+			OutstandingReturnsReset: true,
+		})
+		if err != nil {
+			return fmt.Errorf("failed to marshal driver_update queue payload")
+		}
+
+		if err := h.bus.PublishMessage(
+			ctx,
+			messaging.ServicesExchange,
+			messaging.DriverCmdDetailsUpdate,
+			messaging.AmqpMessage{Data: data},
+		); err != nil {
+			return fmt.Errorf("failed to publish %s event", messaging.DriverCmdDetailsUpdate)
+		}
 	}
 
 	if tripServicePayload != nil {
@@ -391,33 +427,33 @@ func (h *PaymentEventsHandler) HandleCashPayment(ctx context.Context, p messagin
 func (h *PaymentEventsHandler) HandleDriverPayout(ctx context.Context, p messaging.AmqpDeliveryPayload) error {
 	var msg messaging.AmqpMessage
 	if err := json.Unmarshal(p.Body, &msg); err != nil {
-		return fmt.Errorf("Failed to unmarshal message from %s event: %v", p.RoutingKey, err)
+		return fmt.Errorf("failed to unmarshal message from %s event: %v", p.RoutingKey, err)
 	}
 
 	var payoutPayload messaging.DriverPayoutPayload
 	if err := json.Unmarshal(msg.Data, &payoutPayload); err != nil {
-		return fmt.Errorf("Failed to unmarshal payload from %s event: %v", p.RoutingKey, err)
+		return fmt.Errorf("failed to unmarshal payload from %s event: %v", p.RoutingKey, err)
 	}
 
 	// Check payment gateway status
 	gatewayStatusKey := "gateway:paystack:status"
 	n, err := h.cache.Exists(ctx, gatewayStatusKey).Result()
 	if err != nil {
-		return fmt.Errorf("Error fetching gateway status from cache")
+		return fmt.Errorf("failed to fetch gateway status from cache")
 	}
 
 	if n > 0 {
 		log.Error().Msg("Failed to process driver payout. Paystack API is currently unavailable")
-		return fmt.Errorf("Payment gateway is currently unavailable")
+		return fmt.Errorf("payment gateway is currently unavailable")
 	}
 
 	// Create payout transactions
 	var txnData []repo.CreateTransactionData
 	for _, d := range payoutPayload.Drivers {
-		txnFee := h.calculateTransferFee(d.PendingPayout)
+		txnFee := h.calculateTransferFee(d.Amount)
 		txnData = append(txnData, repo.CreateTransactionData{
-			DriverRecipientCode: d.TransferRecipientCode,
-			Amount:              d.PendingPayout - txnFee,
+			DriverRecipientCode: d.RecipientCode,
+			Amount:              d.Amount - txnFee,
 			Type:                types.TransactionPayout,
 			TransferFee:         txnFee,
 		})
@@ -431,10 +467,10 @@ func (h *PaymentEventsHandler) HandleDriverPayout(ctx context.Context, p messagi
 	// Configure bulk transfer payload
 	var transfers []*contracts.TransferDetails
 	for i, d := range payoutPayload.Drivers {
-		txnFee := h.calculateTransferFee(d.PendingPayout)
+		txnFee := h.calculateTransferFee(d.Amount)
 		transfers = append(transfers, &contracts.TransferDetails{
-			Amount:    d.PendingPayout - txnFee,
-			Recipient: d.TransferRecipientCode,
+			Amount:    d.Amount - txnFee,
+			Recipient: d.RecipientCode,
 			Reference: txnIDs[i],
 			Reason:    "WAYFARE INC. - Driver Payout",
 		})
@@ -446,7 +482,7 @@ func (h *PaymentEventsHandler) HandleDriverPayout(ctx context.Context, p messagi
 		Transfers: transfers,
 	})
 	if err != nil {
-		return fmt.Errorf("Failed to marshal bulk transfer payload. %s", err.Error())
+		return fmt.Errorf("failed to marshal bulk transfer payload. %s", err.Error())
 	}
 
 	// Configure request details
@@ -457,7 +493,7 @@ func (h *PaymentEventsHandler) HandleDriverPayout(ctx context.Context, p messagi
 		bytes.NewBuffer(transferPayload),
 	)
 	if err != nil {
-		return fmt.Errorf("Error configuring bulk transfer request. %s", err.Error())
+		return fmt.Errorf("failed to configure bulk transfer request. %s", err.Error())
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -466,7 +502,7 @@ func (h *PaymentEventsHandler) HandleDriverPayout(ctx context.Context, p messagi
 	response, err := h.httpClient.Do(req)
 	if err != nil {
 		log.Error().Err(err).Msg("Error sending bulk transfer request to Paystack API")
-		return fmt.Errorf("Error sending bulk transfer request")
+		return fmt.Errorf("failed to send bulk transfer request")
 	}
 	defer response.Body.Close()
 
@@ -495,7 +531,7 @@ func (h *PaymentEventsHandler) HandleDriverPayout(ctx context.Context, p messagi
 			}
 		}
 
-		return fmt.Errorf("Payment gateway is currently unavailable")
+		return fmt.Errorf("payment gateway is currently unavailable")
 	}
 
 	// 15-sec wait to handle queue retries and Paystack API rate limits

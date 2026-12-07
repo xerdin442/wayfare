@@ -324,6 +324,12 @@ func (h *RouteHandler) claimTripOffer(ctx context.Context, tripId, driverId stri
 	if err := json.Unmarshal([]byte(raw), &trip); err != nil {
 		return nil, fmt.Errorf("failed to decode trip offer: %w", err)
 	}
+
+	// The driver has responded, so their offer slot is freed for future trips.
+	if err := h.cfg.Cache.Del(ctx, contracts.PendingTripOfferKey(driverId)).Err(); err != nil {
+		log.Error().Err(err).Str("driver_id", driverId).Msg("Failed to clear pending driver offer")
+	}
+
 	return &trip, nil
 }
 

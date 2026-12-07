@@ -20,6 +20,12 @@ func TripOfferKey(tripId, driverId string) string {
 	return fmt.Sprintf("trip_offer:%s:%s", tripId, driverId)
 }
 
+// PendingTripOfferKey marks a driver as deciding on an offer, so matching doesn't
+// stack a second trip on them. It is cleared when the offer is claimed or expires.
+func PendingTripOfferKey(driverId string) string {
+	return fmt.Sprintf("pending_trip_offer:%s", driverId)
+}
+
 type WebsocketMessage struct {
 	Type string `json:"type"`
 	Data any    `json:"data,omitempty"`

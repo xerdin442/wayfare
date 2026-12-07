@@ -12,6 +12,7 @@ import (
 	"github.com/xerdin442/wayfare/shared/util"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -22,9 +23,8 @@ type DriverRepository struct {
 type DriverUpdateData struct {
 	Status                  types.DriverStatus
 	TripCountUpdate         bool
-	SplitAmount             int64
-	BalanceUpdate           bool
-	PendingReturnsUpdate    bool
+	BalanceDelta            int64
+	ReturnsDelta            int64
 	OutstandingReturnsReset bool
 }
 
@@ -59,15 +59,61 @@ func (r *DriverRepository) GetDriverByID(ctx context.Context, driverId string) (
 	return &driver, nil
 }
 
-func (r *DriverRepository) GetDriverByPackage(ctx context.Context, driverIDs []string, packageSlug types.CarPackage) string {
+func (r *DriverRepository) GetEligibleDriverIDs(ctx context.Context, driverIDs []string, packageSlug types.CarPackage) ([]string, error) {
+	if len(driverIDs) == 0 {
+		return nil, nil
+	}
+
+	objectIDs := make([]bson.ObjectID, 0, len(driverIDs))
 	for _, id := range driverIDs {
-		driver, err := r.GetDriverByID(ctx, id)
-		if err == nil && driver != nil && driver.CarPackage == packageSlug {
-			return id
+		objectID, err := bson.ObjectIDFromHex(id)
+		if err != nil {
+			continue
+		}
+		objectIDs = append(objectIDs, objectID)
+	}
+
+	if len(objectIDs) == 0 {
+		return nil, nil
+	}
+
+	filter := bson.M{
+		"_id":                 bson.M{"$in": objectIDs},
+		"car_package":         packageSlug,
+		"status":              types.DriverStatusOnline,
+		"is_verified":         true,
+		"outstanding_returns": int64(0),
+	}
+
+	cursor, err := r.driverColl.Find(ctx, filter, options.Find().SetProjection(bson.M{"_id": 1}))
+	if err != nil {
+		log.Error().Err(err).Str("collection", "drivers").Msg("Database query error")
+		return nil, err
+	}
+	defer cursor.Close(ctx)
+
+	var docs []struct {
+		ID bson.ObjectID `bson:"_id"`
+	}
+	if err := cursor.All(ctx, &docs); err != nil {
+		log.Error().Err(err).Str("collection", "drivers").Msg("Database cursor error")
+		return nil, err
+	}
+
+	eligible := make(map[string]struct{}, len(docs))
+	for _, doc := range docs {
+		eligible[doc.ID.Hex()] = struct{}{}
+	}
+
+	// Preserve proximity order from the geo search.
+	ordered := make([]string, 0, len(eligible))
+	for _, id := range driverIDs {
+		if _, ok := eligible[id]; ok {
+			ordered = append(ordered, id)
 		}
 	}
 
-	return ""
+	return ordered, nil
 }
 
 func (r *DriverRepository) GetDriverByEmail(ctx context.Context, email string) (*models.DriverModel, error) {
@@ -152,14 +198,14 @@ func (r *DriverRepository) UpdateDriverDetails(ctx context.Context, driverId str
 	if data.TripCountUpdate {
 		incFields["total_completed_trips"] = 1
 	}
-	if data.BalanceUpdate {
-		incFields["available_balance"] = data.SplitAmount
+	if data.BalanceDelta != 0 {
+		incFields["available_balance"] = data.BalanceDelta
 	}
-	if data.PendingReturnsUpdate {
-		incFields["pending_returns"] = data.SplitAmount
+	if data.ReturnsDelta != 0 {
+		incFields["pending_returns"] = data.ReturnsDelta
 	}
 	if data.OutstandingReturnsReset {
-		setFields["outstanding_returns"] = 0
+		setFields["outstanding_returns"] = int64(0)
 	}
 	if data.Status != "" {
 		setFields["status"] = data.Status
@@ -181,34 +227,47 @@ func (r *DriverRepository) UpdateDriverDetails(ctx context.Context, driverId str
 	return nil
 }
 
-func (r *DriverRepository) BatchResetBalances(ctx context.Context) error {
-	pipeline := mongo.Pipeline{
+// resetBalancesPipeline nets cash returns against card earnings before moving
+// anything to payout, so a driver is paid what they are actually owed and only
+// the shortfall becomes outstanding returns.
+func resetBalancesPipeline(now time.Time) mongo.Pipeline {
+	return mongo.Pipeline{
+		bson.D{{Key: "$set", Value: bson.D{
+			{Key: "_net_balance", Value: bson.D{{Key: "$subtract", Value: bson.A{"$available_balance", "$pending_returns"}}}},
+		}}},
+		bson.D{{Key: "$set", Value: bson.D{
+			{Key: "outstanding_returns", Value: bson.D{{Key: "$cond", Value: bson.A{
+				bson.D{{Key: "$lt", Value: bson.A{"$_net_balance", int64(0)}}},
+				bson.D{{Key: "$add", Value: bson.A{
+					"$outstanding_returns",
+					bson.D{{Key: "$subtract", Value: bson.A{"$pending_returns", "$available_balance"}}},
+				}}},
+				"$outstanding_returns",
+			}}}},
+			{Key: "available_balance", Value: bson.D{{Key: "$max", Value: bson.A{"$_net_balance", int64(0)}}}},
+			{Key: "pending_returns", Value: int64(0)},
+		}}},
 		bson.D{{Key: "$set", Value: bson.D{
 			// Transfer earnings to payout if they exceed 2000 naira
 			{Key: "pending_payout", Value: bson.D{{Key: "$cond", Value: bson.A{
-				bson.D{{Key: "$gt", Value: bson.A{"$available_balance", 200000}}},
+				bson.D{{Key: "$gt", Value: bson.A{"$available_balance", int64(200000)}}},
 				bson.D{{Key: "$add", Value: bson.A{"$pending_payout", "$available_balance"}}},
 				"$pending_payout",
 			}}}},
 			// Reset balance if earnings were transferred to payout
 			{Key: "available_balance", Value: bson.D{{Key: "$cond", Value: bson.A{
-				bson.D{{Key: "$gt", Value: bson.A{"$available_balance", 200000}}},
-				0,
+				bson.D{{Key: "$gt", Value: bson.A{"$available_balance", int64(200000)}}},
+				int64(0),
 				"$available_balance",
 			}}}},
-			// Update outstanding returns if there are any pending returns
-			{Key: "outstanding_returns", Value: bson.D{{Key: "$cond", Value: bson.A{
-				bson.D{{Key: "$gt", Value: bson.A{"$pending_returns", 0}}},
-				bson.D{{Key: "$add", Value: bson.A{"$outstanding_returns", "$pending_returns"}}},
-				"$outstanding_returns",
-			}}}},
-			// Reset pending returns
-			{Key: "pending_returns", Value: 0},
-			{Key: "updated_at", Value: time.Now()},
+			{Key: "updated_at", Value: now},
 		}}},
+		bson.D{{Key: "$unset", Value: "_net_balance"}},
 	}
+}
 
-	if _, err := r.driverColl.UpdateMany(ctx, bson.M{}, pipeline); err != nil {
+func (r *DriverRepository) BatchResetBalances(ctx context.Context) error {
+	if _, err := r.driverColl.UpdateMany(ctx, bson.M{}, resetBalancesPipeline(time.Now())); err != nil {
 		log.Error().Err(err).Str("collection", "drivers").Msg("Database update error")
 		return err
 	}
@@ -237,7 +296,7 @@ func (r *DriverRepository) ResetPendingPayout(ctx context.Context, recipientCode
 	filter := bson.M{"transfer_recipient_code": recipientCode}
 	update := bson.M{
 		"$set": bson.M{
-			"pending_payout": 0,
+			"pending_payout": int64(0),
 			"updated_at":     time.Now(),
 		},
 	}

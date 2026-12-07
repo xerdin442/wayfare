@@ -40,8 +40,17 @@ func (h *DriverTasksHandler) ProcessDriverPayouts(ctx context.Context) error {
 	for i := 0; i < len(drivers); i += batchSize {
 		end := min(i+batchSize, len(drivers))
 
+		payouts := make([]messaging.DriverPayout, 0, end-i)
+		for _, d := range drivers[i:end] {
+			payouts = append(payouts, messaging.DriverPayout{
+				DriverID:      d.ID.Hex(),
+				RecipientCode: d.TransferRecipientCode,
+				Amount:        d.PendingPayout,
+			})
+		}
+
 		data, err := json.Marshal(messaging.DriverPayoutPayload{
-			Drivers: drivers[i:end],
+			Drivers: payouts,
 		})
 		if err != nil {
 			return fmt.Errorf("Failed to marshal driver_payout queue payload: %v", err)

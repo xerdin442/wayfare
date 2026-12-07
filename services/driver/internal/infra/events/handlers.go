@@ -18,13 +18,20 @@ import (
 	"github.com/xerdin442/wayfare/shared/types"
 )
 
+type driverRepository interface {
+	GetDriverByID(ctx context.Context, driverId string) (*models.DriverModel, error)
+	GetEligibleDriverIDs(ctx context.Context, driverIDs []string, packageSlug types.CarPackage) ([]string, error)
+	UpdateDriverDetails(ctx context.Context, driverId string, data *repo.DriverUpdateData) error
+	ResetPendingPayout(ctx context.Context, recipientCode string) error
+}
+
 type DriverEventsHandler struct {
-	repo  *repo.DriverRepository
+	repo  driverRepository
 	cache *redis.Client
 	bus   messaging.MessageBus
 }
 
-func NewDriverEventsHandler(r *repo.DriverRepository, b messaging.MessageBus, c *redis.Client) *DriverEventsHandler {
+func NewDriverEventsHandler(r driverRepository, b messaging.MessageBus, c *redis.Client) *DriverEventsHandler {
 	return &DriverEventsHandler{
 		repo:  r,
 		cache: c,
@@ -32,14 +39,9 @@ func NewDriverEventsHandler(r *repo.DriverRepository, b messaging.MessageBus, c 
 	}
 }
 
-func (h *DriverEventsHandler) calculateDriverSplit(ctx context.Context, driverID string, rideFare int64) (int64, error) {
-	driver, err := h.repo.GetDriverByID(ctx, driverID)
-	if err != nil {
-		return 0, err
-	}
-
+func splitForTier(rideFare int64, tier types.DriverTier) int64 {
 	var splitRate float64
-	switch driver.Tier {
+	switch tier {
 	case types.TierGold:
 		splitRate = 0.85
 	case types.TierSilver:
@@ -51,7 +53,49 @@ func (h *DriverEventsHandler) calculateDriverSplit(ctx context.Context, driverID
 	}
 
 	driverSplit := int64(float64(rideFare) * splitRate)
-	return ((driverSplit + 5) / 10) * 10, nil
+	return ((driverSplit + 5) / 10) * 10
+}
+
+func (h *DriverEventsHandler) calculateDriverSplit(ctx context.Context, driverID string, rideFare int64) (int64, error) {
+	driver, err := h.repo.GetDriverByID(ctx, driverID)
+	if err != nil {
+		return 0, err
+	}
+
+	return splitForTier(rideFare, driver.Tier), nil
+}
+
+type driverUpdateDeltas struct {
+	balanceDelta    int64
+	returnsDelta    int64
+	driverSplit     int64
+	platformSplit   int64
+	recordAnalytics bool
+}
+
+// calculateDriverDeltas derives the balance and returns changes from an update.
+// Card trips credit available_balance with the driver's split and tip; cash trips
+// leave the driver holding the fare and only make them owe the platform commission.
+// Cash tips never pass through the platform, so they are excluded from returns.
+func calculateDriverDeltas(payload messaging.DriverUpdateQueuePayload, driverSplit int64) driverUpdateDeltas {
+	deltas := driverUpdateDeltas{driverSplit: driverSplit}
+	if payload.RideFare <= 0 {
+		return deltas
+	}
+
+	switch {
+	case payload.BalanceUpdate:
+		deltas.balanceDelta = driverSplit + payload.Tip
+		deltas.platformSplit = payload.RideFare - driverSplit - payload.TransactionFee
+	case payload.PendingReturnsUpdate:
+		deltas.returnsDelta = payload.RideFare - driverSplit
+		deltas.platformSplit = payload.RideFare - driverSplit
+	default:
+		return deltas
+	}
+
+	deltas.recordAnalytics = true
+	return deltas
 }
 
 func (h *DriverEventsHandler) FindAndAssignDriver(ctx context.Context, p messaging.AmqpDeliveryPayload) error {
@@ -79,6 +123,7 @@ func (h *DriverEventsHandler) FindAndAssignDriver(ctx context.Context, p messagi
 		Radius:     5,
 		RadiusUnit: "km",
 		Sort:       "ASC",
+		Count:      50,
 	}).Result()
 	if err != nil {
 		return fmt.Errorf("failed to find nearby drivers: %v", err)
@@ -97,42 +142,71 @@ func (h *DriverEventsHandler) FindAndAssignDriver(ctx context.Context, p messagi
 		if err := h.cache.Expire(ctx, cacheKey, 15*time.Minute).Err(); err != nil {
 			return fmt.Errorf("failed to set expiry on blacklisted drivers: %v", err)
 		}
+
+		// The driver is no longer deciding on this trip, so free their offer slot.
+		h.releaseOffer(ctx, payload.Trip.ID, payload.DriverID)
 	}
 
 	// Fetch blacklisted drivers
 	blacklistedDrivers, err := h.cache.SMembers(ctx, cacheKey).Result()
-	if err != nil && err != redis.Nil {
-		log.Error().Err(err).Msg("failed to fetch blacklisted drivers")
+	if err != nil {
+		return fmt.Errorf("failed to fetch blacklisted drivers: %v", err)
 	}
 
-	// Check active presence of nearby drivers
+	// Check active presence and pending offers for nearby drivers
 	pipe := h.cache.Pipeline()
 	presenceCmds := make([]*redis.IntCmd, len(nearbyDrivers))
+	pendingOfferCmds := make([]*redis.IntCmd, len(nearbyDrivers))
 	for i, driverID := range nearbyDrivers {
 		presenceCmds[i] = pipe.Exists(ctx, "active_driver:"+driverID)
+		pendingOfferCmds[i] = pipe.Exists(ctx, contracts.PendingTripOfferKey(driverID))
 	}
-	pipe.Exec(ctx)
+	if _, err := pipe.Exec(ctx); err != nil {
+		return fmt.Errorf("failed to check driver availability: %v", err)
+	}
 
 	// Filter nearby drivers
-	var eligibleDrivers []string
+	var candidates []string
 	var staleIDs []any
 	for i, driverID := range nearbyDrivers {
 		if presenceCmds[i].Val() == 0 {
 			staleIDs = append(staleIDs, driverID)
 			continue
 		}
+		// A driver with a live offer is already deciding on another trip.
+		if pendingOfferCmds[i].Val() > 0 {
+			continue
+		}
 		if !slices.Contains(blacklistedDrivers, driverID) {
-			eligibleDrivers = append(eligibleDrivers, driverID)
+			candidates = append(candidates, driverID)
 		}
 	}
 
 	// Remove inactive drivers from location tracker
 	if len(staleIDs) > 0 {
-		h.cache.ZRem(ctx, "drivers_locations", staleIDs...)
+		if err := h.cache.ZRem(ctx, "drivers_locations", staleIDs...).Err(); err != nil {
+			log.Error().Err(err).Msg("failed to remove inactive drivers from location tracker")
+		}
 	}
 
-	// Find matching driver
-	targetDriverID := h.repo.GetDriverByPackage(ctx, eligibleDrivers, payload.Trip.SelectedFare.PackageSlug)
+	// Get eligible driver (package, online, verified, no outstanding returns)
+	eligibleDrivers, err := h.repo.GetEligibleDriverIDs(ctx, candidates, payload.Trip.SelectedFare.PackageSlug)
+	if err != nil {
+		return fmt.Errorf("failed to find eligible drivers: %v", err)
+	}
+
+	// Reserve the first driver whose offer slot is still free.
+	targetDriverID := ""
+	for _, driverID := range eligibleDrivers {
+		reserved, err := h.cache.SetNX(ctx, contracts.PendingTripOfferKey(driverID), payload.Trip.ID, contracts.TripOfferTTL).Result()
+		if err != nil {
+			return fmt.Errorf("failed to reserve driver offer: %v", err)
+		}
+		if reserved {
+			targetDriverID = driverID
+			break
+		}
+	}
 
 	// No drivers found
 	if targetDriverID == "" {
@@ -178,9 +252,11 @@ func (h *DriverEventsHandler) FindAndAssignDriver(ctx context.Context, p messagi
 	// Record the offer first, so the assigned driver's action can be verified against it
 	offer, err := json.Marshal(payload.Trip)
 	if err != nil {
+		h.releaseOffer(ctx, payload.Trip.ID, targetDriverID)
 		return fmt.Errorf("failed to marshal trip offer: %v", err)
 	}
 	if err := h.cache.Set(ctx, contracts.TripOfferKey(payload.Trip.ID, targetDriverID), offer, contracts.TripOfferTTL).Err(); err != nil {
+		h.releaseOffer(ctx, payload.Trip.ID, targetDriverID)
 		return fmt.Errorf("failed to store trip offer: %v", err)
 	}
 
@@ -190,6 +266,7 @@ func (h *DriverEventsHandler) FindAndAssignDriver(ctx context.Context, p messagi
 		Data: payload.Trip,
 	})
 	if err != nil {
+		h.releaseOffer(ctx, payload.Trip.ID, targetDriverID)
 		return fmt.Errorf("failed to marshal websocket message: %v", err)
 	}
 
@@ -199,56 +276,80 @@ func (h *DriverEventsHandler) FindAndAssignDriver(ctx context.Context, p messagi
 		messaging.AmqpEvent(fmt.Sprintf("user.%s", targetDriverID)),
 		messaging.AmqpMessage{Data: data},
 	); err != nil {
+		h.releaseOffer(ctx, payload.Trip.ID, targetDriverID)
 		return fmt.Errorf("failed to publish gateway event: %v", err)
 	}
 
 	return nil
 }
 
+func (h *DriverEventsHandler) releaseOffer(ctx context.Context, tripID, driverID string) {
+	if err := h.cache.Del(
+		ctx,
+		contracts.TripOfferKey(tripID, driverID),
+		contracts.PendingTripOfferKey(driverID),
+	).Err(); err != nil {
+		log.Error().Err(err).
+			Str("trip_id", tripID).
+			Str("driver_id", driverID).
+			Msg("failed to release driver offer")
+	}
+}
+
 func (h *DriverEventsHandler) HandleDriverUpdate(ctx context.Context, p messaging.AmqpDeliveryPayload) error {
 	var msg messaging.AmqpMessage
 	if err := json.Unmarshal(p.Body, &msg); err != nil {
-		return fmt.Errorf("Failed to unmarshal message from %s event: %v", p.RoutingKey, err)
+		return fmt.Errorf("failed to unmarshal message from %s event: %v", p.RoutingKey, err)
 	}
 
 	var payload messaging.DriverUpdateQueuePayload
 	if err := json.Unmarshal(msg.Data, &payload); err != nil {
-		return fmt.Errorf("Failed to unmarshal payload from %s event: %v", p.RoutingKey, err)
+		return fmt.Errorf("failed to unmarshal payload from %s event: %v", p.RoutingKey, err)
 	}
 
-	splitAmount, err := h.calculateDriverSplit(ctx, payload.DriverID, payload.RideFare)
-	if err != nil {
+	// Payout confirmations only need the recipient code. Handling them before any
+	// driver lookup keeps a send from failing on a missing or invalid driver ID.
+	if payload.RecipientCode != "" {
+		return h.repo.ResetPendingPayout(ctx, payload.RecipientCode)
+	}
+
+	if payload.DriverID == "" {
+		return fmt.Errorf("driver update for %s has no driver id", p.RoutingKey)
+	}
+
+	// Only monetary updates need the driver's tier, so status-only updates never
+	// depend on this read.
+	var driverSplit int64
+	if payload.RideFare > 0 {
+		split, err := h.calculateDriverSplit(ctx, payload.DriverID, payload.RideFare)
+		if err != nil {
+			return err
+		}
+		driverSplit = split
+	}
+
+	deltas := calculateDriverDeltas(payload, driverSplit)
+
+	updateData := &repo.DriverUpdateData{
+		Status:                  payload.Status,
+		TripCountUpdate:         payload.TripCountUpdate,
+		BalanceDelta:            deltas.balanceDelta,
+		ReturnsDelta:            deltas.returnsDelta,
+		OutstandingReturnsReset: payload.OutstandingReturnsReset,
+	}
+	if err := h.repo.UpdateDriverDetails(ctx, payload.DriverID, updateData); err != nil {
 		return err
 	}
 
-	if payload.RecipientCode != "" {
-		if err := h.repo.ResetPendingPayout(ctx, payload.RecipientCode); err != nil {
-			return err
-		}
-	} else {
-		updateData := &repo.DriverUpdateData{
-			Status:                  payload.Status,
-			SplitAmount:             splitAmount + payload.Tip,
-			TripCountUpdate:         payload.TripCountUpdate,
-			BalanceUpdate:           payload.BalanceUpdate,
-			PendingReturnsUpdate:    payload.PendingReturnsUpdate,
-			OutstandingReturnsReset: payload.OutstandingReturnsReset,
-		}
-		if err := h.repo.UpdateDriverDetails(ctx, payload.DriverID, updateData); err != nil {
-			return err
-		}
-
-		if !payload.OutstandingReturnsReset {
-			tripEvent := &models.TripEventModel{
-				DriverID:      payload.DriverID,
-				DriverSplit:   decimal.New(splitAmount, -2),
-				PlatformSplit: decimal.New(payload.RideFare-splitAmount-payload.TransactionFee, -2),
-			}
-			if err := analytics.SendEvent(ctx, h.bus, tripEvent); err != nil {
-				return err
-			}
-		}
+	// Status-only updates carry no money, so they would only add empty rows.
+	if !deltas.recordAnalytics {
+		return nil
 	}
 
-	return nil
+	tripEvent := &models.TripEventModel{
+		DriverID:      payload.DriverID,
+		DriverSplit:   decimal.New(deltas.driverSplit, -2),
+		PlatformSplit: decimal.New(deltas.platformSplit, -2),
+	}
+	return analytics.SendEvent(ctx, h.bus, tripEvent)
 }
