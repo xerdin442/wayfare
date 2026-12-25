@@ -1,3 +1,10 @@
+x-service-healthcheck: &service-healthcheck
+  test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2112/readyz"]
+  interval: 5s
+  timeout: 5s
+  retries: 6
+  start_period: 30s
+
 # Infrastructure ports are only published on the host's loopback interface, for local
 # tools such as MongoDB Compass. Services reach each other over the wayfare network.
 services:
@@ -133,16 +140,17 @@ services:
       clickhouse:
         condition: service_healthy
       trip-service:
-        condition: service_started
+        condition: service_healthy
       driver-service:
-        condition: service_started
+        condition: service_healthy
       rider-service:
-        condition: service_started
+        condition: service_healthy
       payment-service:
-        condition: service_started
+        condition: service_healthy
     expose:
       - "8080"
       - "2112"
+    healthcheck: *service-healthcheck
     networks:
       - wayfare
 
@@ -154,6 +162,7 @@ services:
     expose:
       - "50051"
       - "2112"
+    healthcheck: *service-healthcheck
     depends_on:
       mongodb:
         condition: service_healthy
@@ -172,6 +181,7 @@ services:
     expose:
       - "50051"
       - "2112"
+    healthcheck: *service-healthcheck
     depends_on:
       mongodb:
         condition: service_healthy
@@ -190,6 +200,7 @@ services:
     expose:
       - "50051"
       - "2112"
+    healthcheck: *service-healthcheck
     depends_on:
       mongodb:
         condition: service_healthy
@@ -204,6 +215,7 @@ services:
     expose:
       - "50051"
       - "2112"
+    healthcheck: *service-healthcheck
     depends_on:
       mongodb:
         condition: service_healthy

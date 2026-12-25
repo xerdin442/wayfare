@@ -16,6 +16,7 @@ import (
 	"github.com/shopspring/decimal"
 	repo "github.com/xerdin442/wayfare/services/payment/internal/infra/repository"
 	"github.com/xerdin442/wayfare/services/payment/internal/secrets"
+	"github.com/xerdin442/wayfare/services/payment/internal/telemetry"
 	"github.com/xerdin442/wayfare/shared/analytics"
 	"github.com/xerdin442/wayfare/shared/contracts"
 	"github.com/xerdin442/wayfare/shared/messaging"
@@ -335,6 +336,7 @@ func (h *PaymentEventsHandler) settlePayout(ctx context.Context, transaction *mo
 	if err := h.repo.UpdateTransaction(ctx, transaction.ID.Hex(), status, types.ProviderPaystack); err != nil {
 		return err
 	}
+	telemetry.RecordSettled(ctx, transaction.Type, types.ProviderPaystack, status, 1)
 
 	if err := h.checkTransferRetries(ctx, recipientCode); err != nil {
 		log.Error().Err(err).Str("recipient", recipientCode).Msg("Error checking transfer retries")
@@ -420,6 +422,7 @@ func (h *PaymentEventsHandler) reversePayout(ctx context.Context, transaction *m
 	if err := h.repo.MarkPayoutReversed(ctx, txnID, types.ProviderPaystack); err != nil {
 		return err
 	}
+	telemetry.RecordSettled(ctx, transaction.Type, types.ProviderPaystack, types.PaymentStatusReversed, 1)
 
 	log.Warn().
 		Str("txn_id", txnID).
@@ -444,6 +447,7 @@ func (h *PaymentEventsHandler) settleCharge(
 	if err := h.repo.UpdateTransaction(ctx, txnID, status, provider); err != nil {
 		return err
 	}
+	telemetry.RecordSettled(ctx, transaction.Type, provider, status, 1)
 
 	userID := metadata.UserID
 	if userID == "" && !transaction.DriverID.IsZero() {
@@ -519,6 +523,8 @@ func (h *PaymentEventsHandler) HandleCashPayment(ctx context.Context, p messagin
 	if err != nil {
 		return err
 	}
+
+	telemetry.RecordSettled(ctx, types.TransactionRideFare, "none", types.PaymentStatusSuccess, 1)
 
 	// Send transaction status to rider
 	if err := h.sendTransactionStatus(ctx, payload.RiderID, types.PaymentStatusSuccess); err != nil {
@@ -698,6 +704,7 @@ func (h *PaymentEventsHandler) HandleDriverPayout(ctx context.Context, p messagi
 		if err := h.repo.UpdateBatchTransactions(ctx, sentIDs, types.PaymentStatusFailed, types.ProviderPaystack); err != nil {
 			return err
 		}
+		telemetry.RecordSettled(ctx, types.TransactionPayout, types.ProviderPaystack, types.PaymentStatusFailed, len(sentIDs))
 
 		if err := h.sendPayoutAnalytics(ctx, transfers, types.PaymentStatusFailed); err != nil {
 			return err
@@ -746,6 +753,7 @@ func (h *PaymentEventsHandler) HandleDriverPayout(ctx context.Context, p messagi
 	if err := h.repo.UpdateBatchTransactions(ctx, failedIDs, types.PaymentStatusFailed, types.ProviderPaystack); err != nil {
 		return err
 	}
+	telemetry.RecordSettled(ctx, types.TransactionPayout, types.ProviderPaystack, types.PaymentStatusFailed, len(failedIDs))
 
 	return h.sendPayoutAnalytics(ctx, failedTransfers, types.PaymentStatusFailed)
 }

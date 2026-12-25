@@ -9,6 +9,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/xerdin442/wayfare/services/api-gateway/internal/api/handlers"
 	"github.com/xerdin442/wayfare/services/api-gateway/internal/api/middleware"
+	"github.com/xerdin442/wayfare/shared/health"
 	"github.com/xerdin442/wayfare/shared/types"
 	"go.opentelemetry.io/contrib/instrumentation/github.com/gin-gonic/gin/otelgin"
 )
@@ -48,9 +49,7 @@ func (app *application) routes() http.Handler {
 	r.Use(m.RateLimiters(paymentCallbackPath, livenessPath)...)
 
 	// Liveness check
-	r.GET(livenessPath, func(c *gin.Context) {
-		c.Status(http.StatusOK)
-	})
+	r.GET(livenessPath, gin.WrapF(health.Live))
 
 	// Websockets
 	ws := r.Group("/ws")

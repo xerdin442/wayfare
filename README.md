@@ -79,6 +79,21 @@ Clone this repository and follow the instructions to set up the project locally:
 - **Prometheus**: View application metrics at `http://localhost:9090`
 - **RabbitMQ Management**: Monitor queues at `http://localhost:15672`
 
+Every service also serves these on port `2112`, inside the Docker network only:
+
+- `/livez`: the process is running. It checks no dependencies, because a restart can't fix them.
+- `/readyz`: returns `503` when MongoDB, Redis or RabbitMQ is unavailable, for the ones the service uses.
+- `/metrics`: Prometheus metrics. Besides HTTP, gRPC, MongoDB, Redis and Go runtime metrics, these are recorded:
+
+| Metric | Labels | Description |
+|--------|--------|-------------|
+| `wayfare_messages_consume_duration_seconds` | `queue`, `event`, `outcome` | Time to handle a message, including retries. `dead_lettered` and `rejected` outcomes are failures |
+| `wayfare_messages_published_total` | `exchange`, `event`, `outcome` | Messages published |
+| `wayfare_jobs_runs_total` | `job_name`, `outcome` | Scheduled job runs |
+| `wayfare_trips_status_changes_total` | `status` | Trips that entered a status |
+| `wayfare_payments_settled_total` | `type`, `provider`, `status` | Transactions that reached a final status |
+| `wayfare_websocket_connections` | `role` | Open WebSocket connections |
+
 ## Endpoints
 
 All endpoints are prefixed with `/api/v1` except system and websocket endpoints.

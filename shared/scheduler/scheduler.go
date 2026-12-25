@@ -10,8 +10,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog/log"
+	"github.com/xerdin442/wayfare/shared/metrics"
 	"github.com/xerdin442/wayfare/shared/util"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 )
+
+var jobRunsTotal = metrics.NewCounter("jobs.runs", "Scheduled job runs on this replica")
 
 // errLockHeld means another replica has already claimed this run.
 var errLockHeld = errors.New("job is already claimed by another replica")
@@ -36,13 +41,25 @@ func SingleRun(cache *redis.Client, name string, holdFor time.Duration) []gocron
 					log.Debug().Str("job", jobName).Msg("Skipping job claimed by another replica")
 					return
 				}
+				recordRun(jobName, "lock_error")
 				log.Error().Err(err).Str("job", jobName).Msg("Skipping job because its lock could not be checked")
 			}),
+			gocron.AfterJobRuns(func(_ uuid.UUID, jobName string) {
+				recordRun(jobName, "success")
+			}),
 			gocron.AfterJobRunsWithError(func(_ uuid.UUID, jobName string, err error) {
+				recordRun(jobName, "error")
 				log.Error().Err(err).Str("job", jobName).Msg("Scheduled job failed")
 			}),
 		),
 	}
+}
+
+func recordRun(jobName, outcome string) {
+	jobRunsTotal.Add(context.Background(), 1, metric.WithAttributes(
+		attribute.String("job_name", jobName),
+		attribute.String("outcome", outcome),
+	))
 }
 
 type redisLocker struct {

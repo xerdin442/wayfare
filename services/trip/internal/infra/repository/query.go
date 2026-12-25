@@ -9,6 +9,7 @@ import (
 
 	"github.com/paulmach/orb"
 	"github.com/rs/zerolog/log"
+	"github.com/xerdin442/wayfare/shared/metrics"
 	"github.com/xerdin442/wayfare/shared/models"
 	pb "github.com/xerdin442/wayfare/shared/pkg"
 	"github.com/xerdin442/wayfare/shared/types"
@@ -16,7 +17,15 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 )
+
+var statusChangesTotal = metrics.NewCounter("trips.status_changes", "Trips that entered a status")
+
+func recordStatusChange(ctx context.Context, status types.TripStatus) {
+	statusChangesTotal.Add(ctx, 1, metric.WithAttributes(attribute.String("status", string(status))))
+}
 
 var ongoingTripStatuses = []types.TripStatus{
 	types.TripStatusMatched,
@@ -254,6 +263,7 @@ func (r *TripRepository) CreateTrip(ctx context.Context, fareId, userId string) 
 		log.Error().Err(err).Str("collection", "trips").Msg("Database insert error")
 		return nil, err
 	}
+	recordStatusChange(ctx, trip.Status)
 
 	return trip, nil
 }
@@ -311,6 +321,9 @@ func (r *TripRepository) UpdateTrip(ctx context.Context, tripId string, data *Tr
 	if err != nil {
 		log.Error().Err(err).Str("collection", "trips").Msg("Database update error")
 		return nil, false, err
+	}
+	if res.MatchedCount > 0 && data.NewStatus != "" {
+		recordStatusChange(ctx, data.NewStatus)
 	}
 
 	trip, err := r.GetTripByID(ctx, tripId)

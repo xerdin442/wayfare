@@ -125,3 +125,14 @@ func TestHub_ReplacedConnectionDoesNotUnregisterItsReplacement(t *testing.T) {
 		t.Fatal("expected no connection after unregistering")
 	}
 }
+
+func TestCountByRoleIncludesEmptyRoles(t *testing.T) {
+	hub := NewHub()
+	hub.Register(&Client{UserID: "driver-1", Role: types.RoleDriver})
+	hub.Register(&Client{UserID: "driver-2", Role: types.RoleDriver})
+
+	counts := hub.countByRole()
+	if riders, ok := counts[types.RoleRider]; counts[types.RoleDriver] != 2 || !ok || riders != 0 {
+		t.Fatalf("expected 2 drivers and 0 riders, got %v", counts)
+	}
+}

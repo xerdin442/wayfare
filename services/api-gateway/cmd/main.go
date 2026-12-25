@@ -16,6 +16,7 @@ import (
 	"github.com/xerdin442/wayfare/services/api-gateway/internal/secrets"
 	"github.com/xerdin442/wayfare/services/api-gateway/internal/ws"
 	"github.com/xerdin442/wayfare/shared/analytics"
+	"github.com/xerdin442/wayfare/shared/health"
 	"github.com/xerdin442/wayfare/shared/messaging"
 	"github.com/xerdin442/wayfare/shared/metrics"
 	"github.com/xerdin442/wayfare/shared/storage"
@@ -99,10 +100,13 @@ func main() {
 	})
 	defer grpcClients.Close()
 
+	hub := ws.NewHub()
+	hub.RegisterMetrics()
+
 	baseCfg := &base.Config{
 		Env:         env,
 		Cache:       cache,
-		Connections: ws.NewHub(),
+		Connections: hub,
 		Clients:     grpcClients,
 		Queue:       rmq,
 		Uploader: &storage.FileUploadConfig{
@@ -145,7 +149,12 @@ func main() {
 
 	g.Go(func() error {
 		log.Info().Msg("Starting metrics server...")
-		return metrics.Serve(ctx, ":2112")
+		// ClickHouse and the gRPC services are left out, because losing one of them only
+		// affects part of the API
+		return metrics.Serve(ctx, ":2112", health.Checks{
+			"redis":    health.Redis(cache),
+			"rabbitmq": rmq.Ping,
+		})
 	})
 
 	g.Go(func() error {
