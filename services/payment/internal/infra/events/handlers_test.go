@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -32,6 +33,12 @@ type payoutRepoStub struct {
 	updates    []batchUpdate
 	updateErr  error
 	updatedTxn []string
+	reversed   []string
+}
+
+func (s *payoutRepoStub) MarkPayoutReversed(ctx context.Context, txnId string, provider types.PaymentProvider) error {
+	s.reversed = append(s.reversed, txnId)
+	return nil
 }
 
 type batchUpdate struct {
@@ -473,6 +480,73 @@ func TestHandleWebhook_PaystackTransferSuccessConfirmsPaidAmount(t *testing.T) {
 	}
 	if len(repoStub.updatedTxn) != 1 || repoStub.updatedTxn[0] != string(types.PaymentStatusSuccess) {
 		t.Fatalf("expected the payout to be settled, got %v", repoStub.updatedTxn)
+	}
+}
+
+func TestHandleWebhook_PaystackTransferReversal(t *testing.T) {
+	seq, now := int64(4), time.Now()
+
+	tests := []struct {
+		name           string
+		status         types.PaymentStatus
+		seq            *int64
+		reversedAt     *time.Time
+		wantConfirm    bool
+		wantRestore    bool
+		wantTxnUpdated bool
+	}{
+		{name: "after success", status: types.PaymentStatusSuccess, seq: &seq, wantRestore: true},
+		{name: "after success, unnumbered", status: types.PaymentStatusSuccess, wantRestore: true},
+		{name: "before the success webhook", status: types.PaymentStatusPending, seq: &seq, wantConfirm: true, wantRestore: true},
+		{name: "pending and unnumbered", status: types.PaymentStatusPending, wantTxnUpdated: true},
+		{name: "repeated", status: types.PaymentStatusSuccess, seq: &seq, reversedAt: &now},
+		{name: "after failure", status: types.PaymentStatusFailed, seq: &seq},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			txnID, driverID := bson.NewObjectID(), bson.NewObjectID()
+			repoStub := &payoutRepoStub{txn: &models.TransactionModel{
+				ID:                  txnID,
+				DriverID:            driverID,
+				DriverRecipientCode: "rcp_1",
+				Amount:              490000,
+				TransferFee:         10000,
+				Type:                types.TransactionPayout,
+				Status:              tt.status,
+				PayoutSeq:           tt.seq,
+				ReversedAt:          tt.reversedAt,
+			}}
+			bus := &busStub{}
+			h := NewPaymentEventsHandler(repoStub, bus, &cacheStub{}, &secrets.Secrets{})
+
+			if err := h.HandleWebhook(context.Background(), paystackDelivery(t, fmt.Sprintf(
+				`{"event":"transfer.reversed","data":{"reference":%q,"status":"reversed","amount":490000}}`,
+				txnID.Hex(),
+			))); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if got := slices.Contains(bus.events, messaging.DriverCmdDetailsUpdate); got != tt.wantConfirm {
+				t.Fatalf("confirmation published: %v, want %v", got, tt.wantConfirm)
+			}
+			if got := slices.Contains(bus.events, messaging.DriverCmdPayoutReversed); got != tt.wantRestore {
+				t.Fatalf("reversal published: %v, want %v", got, tt.wantRestore)
+			}
+			if got := len(repoStub.reversed) == 1; got != tt.wantRestore {
+				t.Fatalf("marked reversed: %v, want %v", got, tt.wantRestore)
+			}
+			if got := len(repoStub.updatedTxn) == 1; got != tt.wantTxnUpdated {
+				t.Fatalf("status updated: %v, want %v", got, tt.wantTxnUpdated)
+			}
+
+			if tt.wantRestore {
+				want := messaging.PayoutReversalPayload{DriverID: driverID.Hex(), RecipientCode: "rcp_1", Amount: 500000, Reference: txnID.Hex()}
+				if got := published[messaging.PayoutReversalPayload](t, bus, messaging.DriverCmdPayoutReversed); got != want {
+					t.Fatalf("expected %+v, got %+v", want, got)
+				}
+			}
+		})
 	}
 }
 

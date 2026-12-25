@@ -29,6 +29,7 @@ type paymentRepository interface {
 	HasSuccessfulTransaction(ctx context.Context, tripId string) (bool, error)
 	CreateTransaction(ctx context.Context, data *repo.CreateTransactionData) (string, error)
 	UpdateTransaction(ctx context.Context, txnId string, status types.PaymentStatus, provider types.PaymentProvider) error
+	MarkPayoutReversed(ctx context.Context, txnId string, provider types.PaymentProvider) error
 	CreatePayoutTransactions(ctx context.Context, data []repo.CreateTransactionData) ([]string, error)
 	UpdateBatchTransactions(ctx context.Context, txnIDs []string, status types.PaymentStatus, provider types.PaymentProvider) error
 	GetRecentPayoutTransactions(ctx context.Context, recipientCode string) ([]*models.TransactionModel, error)
@@ -239,13 +240,19 @@ func (h *PaymentEventsHandler) handlePaystackWebhook(ctx context.Context, webhoo
 		return err
 	}
 
-	// Idempotent processing to skip settled transactions
-	if transaction.Status != types.PaymentStatusPending {
+	// Idempotent processing to skip settled transactions. A bank can still send back
+	// a payout that was reported as successful.
+	reversal := isPayoutReversal(webhook, transaction)
+	if transaction.Status != types.PaymentStatusPending && !reversal {
 		return nil
 	}
 
 	if transactionExpectedAmount(transaction) != webhook.Data.Amount {
 		return fmt.Errorf("invalid Paystack webhook payload: amount does not match transaction %s", webhook.Data.Reference)
+	}
+
+	if reversal {
+		return h.reversePayout(ctx, transaction, webhook.Data.ProcessingFee)
 	}
 
 	var updatedStatus types.PaymentStatus
@@ -320,15 +327,7 @@ func (h *PaymentEventsHandler) settlePayout(ctx context.Context, transaction *mo
 	recipientCode := transaction.DriverRecipientCode
 
 	if status == types.PaymentStatusSuccess {
-		confirmation := messaging.DriverUpdateQueuePayload{
-			RecipientCode: recipientCode,
-			PayoutAmount:  transaction.Amount + transaction.TransferFee,
-			PayoutSeq:     transaction.PayoutSeq,
-		}
-		if !transaction.DriverID.IsZero() {
-			confirmation.DriverID = transaction.DriverID.Hex()
-		}
-		if err := h.publishDriverUpdate(ctx, confirmation); err != nil {
+		if err := h.confirmPayout(ctx, transaction); err != nil {
 			return err
 		}
 	}
@@ -341,6 +340,10 @@ func (h *PaymentEventsHandler) settlePayout(ctx context.Context, transaction *mo
 		log.Error().Err(err).Str("recipient", recipientCode).Msg("Error checking transfer retries")
 	}
 
+	return h.sendPayoutSettlement(ctx, transaction, status, fee)
+}
+
+func (h *PaymentEventsHandler) sendPayoutSettlement(ctx context.Context, transaction *models.TransactionModel, status types.PaymentStatus, fee int64) error {
 	return analytics.SendEvent(ctx, h.bus, &models.TripEventModel{
 		TransactionRef:  transaction.ID.Hex(),
 		PaymentProvider: types.ProviderPaystack,
@@ -349,6 +352,81 @@ func (h *PaymentEventsHandler) settlePayout(ctx context.Context, transaction *mo
 		TransactionType: transaction.Type,
 		TransactionFee:  decimal.New(fee, -2),
 	})
+}
+
+// confirmPayout takes a payout off the driver's pending balance.
+func (h *PaymentEventsHandler) confirmPayout(ctx context.Context, transaction *models.TransactionModel) error {
+	confirmation := messaging.DriverUpdateQueuePayload{
+		RecipientCode: transaction.DriverRecipientCode,
+		PayoutAmount:  transaction.Amount + transaction.TransferFee,
+		PayoutSeq:     transaction.PayoutSeq,
+	}
+	if !transaction.DriverID.IsZero() {
+		confirmation.DriverID = transaction.DriverID.Hex()
+	}
+
+	return h.publishDriverUpdate(ctx, confirmation)
+}
+
+// isPayoutReversal reports whether the webhook sends back a payout that has been, or
+// may be about to be, taken off the driver's balance. An unnumbered payout that is
+// still pending is left to settlePayout, because its confirmation can't be repeated safely.
+func isPayoutReversal(webhook *contracts.PaystackWebhookPayload, transaction *models.TransactionModel) bool {
+	if !strings.HasPrefix(webhook.Event, "transfer.") ||
+		webhook.Data.Status != string(types.PaymentStatusReversed) ||
+		transaction.Type != types.TransactionPayout ||
+		transaction.ReversedAt != nil {
+		return false
+	}
+
+	return transaction.Status == types.PaymentStatusSuccess ||
+		(transaction.Status == types.PaymentStatusPending && transaction.PayoutSeq != nil)
+}
+
+// reversePayout returns the money to the driver's pending balance under a new payout
+// number. The driver service applies the confirmation and the reversal once each, in
+// any order, so this is safe to repeat or to run alongside the success webhook.
+func (h *PaymentEventsHandler) reversePayout(ctx context.Context, transaction *models.TransactionModel, fee int64) error {
+	// The success webhook hasn't been processed, so close the payout number first
+	if transaction.Status == types.PaymentStatusPending {
+		if err := h.confirmPayout(ctx, transaction); err != nil {
+			return err
+		}
+	}
+
+	txnID := transaction.ID.Hex()
+	reversal := messaging.PayoutReversalPayload{
+		RecipientCode: transaction.DriverRecipientCode,
+		Amount:        transaction.Amount + transaction.TransferFee,
+		Reference:     txnID,
+	}
+	if !transaction.DriverID.IsZero() {
+		reversal.DriverID = transaction.DriverID.Hex()
+	}
+
+	data, err := json.Marshal(reversal)
+	if err != nil {
+		return fmt.Errorf("failed to marshal payout reversal payload: %w", err)
+	}
+	if err := h.bus.PublishMessage(
+		ctx,
+		messaging.ServicesExchange,
+		messaging.DriverCmdPayoutReversed,
+		messaging.AmqpMessage{Data: data},
+	); err != nil {
+		return fmt.Errorf("failed to publish %s event: %w", messaging.DriverCmdPayoutReversed, err)
+	}
+
+	if err := h.repo.MarkPayoutReversed(ctx, txnID, types.ProviderPaystack); err != nil {
+		return err
+	}
+
+	log.Warn().
+		Str("txn_id", txnID).
+		Str("recipient_code", transaction.DriverRecipientCode).
+		Msg("Payout was reversed; returning it to the driver's pending balance")
+
+	return h.sendPayoutSettlement(ctx, transaction, types.PaymentStatusReversed, fee)
 }
 
 // settleCharge records the result of a checkout. The trip, driver and tip come
