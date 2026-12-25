@@ -169,6 +169,7 @@ flowchart TD
 
 - **Ride Fare**: Riders pay for completed trips via Paystack (with automatic Flutterwave fallback). The checkout URL is returned to the client for redirect.
 - **Driver Payouts**: Three scheduled cron jobs process pending driver payouts(initial attempt, with two retries to handle unsettled/failed transactions).
+- **Scheduled Jobs**: Balance rollover, payouts and driver rating updates run on Lagos time. Each run of these jobs, and of the stale trip check, is claimed in Redis, so it executes on one replica only.
 - **Returns**: Drivers can have outstanding returns (when riders pay with cash). These can be paid back via the `/driver/returns/pay` endpoint.
 
 Happy riding! :car:
