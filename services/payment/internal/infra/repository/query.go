@@ -270,6 +270,34 @@ func (r *PaymentRepository) UpdateTransaction(ctx context.Context, txnId string,
 	return nil
 }
 
+// MarkPayoutReversed records the reversal of a payout that was sent. The status stays
+// "success", because changing it would release the payout's number in the unique index
+// and let a repeated payout message pay it again.
+func (r *PaymentRepository) MarkPayoutReversed(ctx context.Context, txnId string, provider types.PaymentProvider) error {
+	txnIdHex, err := bson.ObjectIDFromHex(txnId)
+	if err != nil {
+		log.Error().Err(err).Str("id", txnId).Msg("Invalid transaction ID")
+		return err
+	}
+
+	now := time.Now().UTC()
+	update := bson.M{
+		"$set": bson.M{
+			"status":      types.PaymentStatusSuccess,
+			"provider":    provider,
+			"reversed_at": now,
+			"updated_at":  now,
+		},
+	}
+
+	if _, err := r.txnColl.UpdateOne(ctx, bson.M{"_id": txnIdHex}, update); err != nil {
+		log.Error().Err(err).Str("collection", "transactions").Msg("Database update error")
+		return err
+	}
+
+	return nil
+}
+
 func (r *PaymentRepository) UpdateBatchTransactions(ctx context.Context, txnIDs []string, status types.PaymentStatus, provider types.PaymentProvider) error {
 	var idsHex []bson.ObjectID
 	for _, id := range txnIDs {

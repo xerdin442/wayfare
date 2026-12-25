@@ -96,6 +96,10 @@ func main() {
 		eventsHandler.HandleDriverUpdate,
 		messaging.DriverCmdDetailsUpdate,
 	)
+	w2.RegisterHandler(
+		eventsHandler.HandlePayoutReversal,
+		messaging.DriverCmdPayoutReversed,
+	)
 
 	// Initialize job scheduler
 	sh, err := scheduler.New()

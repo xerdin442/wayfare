@@ -100,6 +100,15 @@ type DriverPayout struct {
 	PayoutSeq     int64  `json:"payout_seq"`
 }
 
+// PayoutReversalPayload returns a reversed payout to the driver's pending balance.
+// Reference is the payout's transaction ID, so a repeated message is applied once.
+type PayoutReversalPayload struct {
+	DriverID      string `json:"driver_id,omitempty"`
+	RecipientCode string `json:"recipient_code"`
+	Amount        int64  `json:"amount"`
+	Reference     string `json:"reference"`
+}
+
 type DriverPayoutPayload struct {
 	Drivers []DriverPayout `json:"drivers"`
 }
@@ -141,6 +150,7 @@ const (
 	DriverCmdStartTrip      AmqpEvent = "driver.cmd.start_trip"
 	DriverCmdEndTrip        AmqpEvent = "driver.cmd.end_trip"
 	DriverCmdDetailsUpdate  AmqpEvent = "driver.cmd.details_update"
+	DriverCmdPayoutReversed AmqpEvent = "driver.cmd.payout_reversed"
 
 	// Payment events
 	PaymentEventWebhookReceived     AmqpEvent = "payment.event.webhook_received"
