@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"time"
-	_ "time/tzdata" // embed the timezone database for minimal container images
 
 	"github.com/paulmach/orb"
 	"github.com/redis/go-redis/v9"
@@ -219,12 +218,7 @@ func (s *TripService) estimateRideFares(ctx context.Context, regionId string, ro
 
 	rideFares := make([]*pb.RideFare, 0, len(priceConfig))
 
-	location, err := time.LoadLocation("Africa/Lagos")
-	if err != nil {
-		log.Warn().Err(err).Msg("failed to load Africa/Lagos timezone, falling back to UTC")
-		location = time.UTC
-	}
-	hour := time.Now().In(location).Hour()
+	hour := time.Now().In(util.LagosLocation()).Hour()
 
 	// Estimate ride fare per package
 	for _, cfg := range priceConfig {

@@ -49,6 +49,7 @@ Single Go module (`github.com/xerdin442/wayfare`) with five services:
 - Put errors shared across packages in `shared/util/errors.go` and match them with `errors.Is`.
 - Log with zerolog and structured fields (`.Err(err).Str("trip_id", id)`). Use `log.Ctx(ctx)` in gateway HTTP handlers. Reserve `log.Fatal` for startup.
 - Run long-lived work in the `errgroup` in `cmd/main.go` and stop it when the root context is cancelled. Use a fresh timeout context for cleanup.
+- Create cron schedulers with `scheduler.New`, which uses Lagos time, and register every job with `scheduler.SingleRun` so each run executes on one replica.
 - Comments explain why, not what.
 
 ## API and gRPC
