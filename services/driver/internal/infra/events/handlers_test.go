@@ -9,6 +9,7 @@ import (
 	repo "github.com/xerdin442/wayfare/services/driver/internal/infra/repository"
 	"github.com/xerdin442/wayfare/shared/messaging"
 	"github.com/xerdin442/wayfare/shared/models"
+	"github.com/xerdin442/wayfare/shared/retry"
 	"github.com/xerdin442/wayfare/shared/types"
 )
 
@@ -18,6 +19,14 @@ type stubDriverRepo struct {
 	update      func(ctx context.Context, id string, data *repo.DriverUpdateData) error
 	reset       func(ctx context.Context, recipientCode string) error
 	confirm     func(ctx context.Context, c *repo.PayoutConfirmation) error
+	restore     func(ctx context.Context, p *repo.PayoutReversal) error
+}
+
+func (s *stubDriverRepo) RestorePayout(ctx context.Context, p *repo.PayoutReversal) error {
+	if s.restore == nil {
+		panic("unexpected RestorePayout")
+	}
+	return s.restore(ctx, p)
 }
 
 func (s *stubDriverRepo) ConfirmPayout(ctx context.Context, c *repo.PayoutConfirmation) error {
@@ -187,6 +196,40 @@ func TestHandleDriverUpdateConfirmsPayoutAmount(t *testing.T) {
 
 	if got == nil || got.DriverID != "driver-1" || got.RecipientCode != "RCP_123" || got.Amount != 500000 || got.PayoutSeq == nil || *got.PayoutSeq != 2 {
 		t.Fatalf("unexpected confirmation: %+v", got)
+	}
+}
+
+func TestHandlePayoutReversal(t *testing.T) {
+	var got *repo.PayoutReversal
+	h := &DriverEventsHandler{repo: &stubDriverRepo{
+		restore: func(_ context.Context, p *repo.PayoutReversal) error {
+			got = p
+			return nil
+		},
+	}}
+
+	deliver := func(payload messaging.PayoutReversalPayload) error {
+		data, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("failed to marshal payload: %v", err)
+		}
+		body, err := json.Marshal(messaging.AmqpMessage{Data: data})
+		if err != nil {
+			t.Fatalf("failed to marshal message: %v", err)
+		}
+		return h.HandlePayoutReversal(context.Background(), messaging.AmqpDeliveryPayload{Body: body})
+	}
+
+	if err := deliver(messaging.PayoutReversalPayload{DriverID: "driver-1", RecipientCode: "RCP", Amount: 500, Reference: "txn"}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := (repo.PayoutReversal{DriverID: "driver-1", RecipientCode: "RCP", Amount: 500, Reference: "txn"}); got == nil || *got != want {
+		t.Fatalf("expected %+v, got %+v", want, got)
+	}
+
+	// Without a reference a repeated message would credit the driver twice
+	if err := deliver(messaging.PayoutReversalPayload{DriverID: "driver-1", Amount: 500}); !retry.IsPermanent(err) {
+		t.Fatalf("expected a permanent error, got %v", err)
 	}
 }
 

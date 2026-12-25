@@ -305,17 +305,34 @@ func (r *DriverRepository) GetDriversForPayout(ctx context.Context) ([]*models.D
 	return drivers, nil
 }
 
+// PayoutReversal describes a confirmed payout that the bank sent back.
+type PayoutReversal struct {
+	DriverID      string
+	RecipientCode string // identifies the driver when a payout has no driver ID
+	Amount        int64  // amount taken from pending_payout, including the transfer fee
+	Reference     string
+}
+
+func payoutDriverFilter(driverId, recipientCode string) (bson.M, error) {
+	if driverId == "" {
+		return bson.M{"transfer_recipient_code": recipientCode}, nil
+	}
+
+	driverIdHex, err := bson.ObjectIDFromHex(driverId)
+	if err != nil {
+		return nil, fmt.Errorf("invalid driver ID %q: %w", driverId, err)
+	}
+
+	return bson.M{"_id": driverIdHex}, nil
+}
+
 // payoutConfirmationUpdate takes the paid amount off the pending payout instead of
 // zeroing it, because a rollover may have added new earnings since the transfer was
 // sent. Matching on payout_seq makes a repeated confirmation a no-op.
 func payoutConfirmationUpdate(c *PayoutConfirmation, now time.Time) (filter, update bson.M, err error) {
-	filter = bson.M{"transfer_recipient_code": c.RecipientCode}
-	if c.DriverID != "" {
-		driverID, err := bson.ObjectIDFromHex(c.DriverID)
-		if err != nil {
-			return nil, nil, fmt.Errorf("invalid driver ID %q: %w", c.DriverID, err)
-		}
-		filter = bson.M{"_id": driverID}
+	filter, err = payoutDriverFilter(c.DriverID, c.RecipientCode)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	if c.PayoutSeq != nil {
@@ -350,6 +367,46 @@ func (r *DriverRepository) ConfirmPayout(ctx context.Context, c *PayoutConfirmat
 			Str("driver_id", c.DriverID).
 			Str("recipient_code", c.RecipientCode).
 			Msg("Payout is already confirmed or its driver does not exist")
+	}
+
+	return nil
+}
+
+// payoutReversalUpdate returns the full amount to the pending payout, so the next
+// payout run sends it again. Recording the reference makes a repeated reversal a no-op.
+func payoutReversalUpdate(p *PayoutReversal, now time.Time) (filter, update bson.M, err error) {
+	filter, err = payoutDriverFilter(p.DriverID, p.RecipientCode)
+	if err != nil {
+		return nil, nil, err
+	}
+	filter["reversed_payouts"] = bson.M{"$ne": p.Reference}
+
+	update = bson.M{
+		"$inc":  bson.M{"pending_payout": p.Amount},
+		"$push": bson.M{"reversed_payouts": p.Reference},
+		"$set":  bson.M{"updated_at": now},
+	}
+
+	return filter, update, nil
+}
+
+func (r *DriverRepository) RestorePayout(ctx context.Context, p *PayoutReversal) error {
+	filter, update, err := payoutReversalUpdate(p, time.Now())
+	if err != nil {
+		return err
+	}
+
+	result, err := r.driverColl.UpdateOne(ctx, filter, update)
+	if err != nil {
+		log.Error().Err(err).Str("collection", "drivers").Msg("Database update error")
+		return err
+	}
+	if result.MatchedCount == 0 {
+		log.Warn().
+			Str("driver_id", p.DriverID).
+			Str("recipient_code", p.RecipientCode).
+			Str("reference", p.Reference).
+			Msg("Payout reversal is already applied or its driver does not exist")
 	}
 
 	return nil

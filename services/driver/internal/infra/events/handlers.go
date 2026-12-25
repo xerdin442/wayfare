@@ -23,6 +23,7 @@ type driverRepository interface {
 	GetEligibleDriverIDs(ctx context.Context, driverIDs []string, packageSlug types.CarPackage) ([]string, error)
 	UpdateDriverDetails(ctx context.Context, driverId string, data *repo.DriverUpdateData) error
 	ConfirmPayout(ctx context.Context, c *repo.PayoutConfirmation) error
+	RestorePayout(ctx context.Context, p *repo.PayoutReversal) error
 	ResetPendingPayout(ctx context.Context, recipientCode string) error
 }
 
@@ -290,6 +291,24 @@ func (h *DriverEventsHandler) releaseOffer(ctx context.Context, tripID, driverID
 			Str("driver_id", driverID).
 			Msg("failed to release driver offer")
 	}
+}
+
+func (h *DriverEventsHandler) HandlePayoutReversal(ctx context.Context, p messaging.AmqpDeliveryPayload) error {
+	var payload messaging.PayoutReversalPayload
+	if err := messaging.DecodePayload(p, &payload); err != nil {
+		return err
+	}
+
+	if payload.Amount <= 0 || payload.Reference == "" || (payload.DriverID == "" && payload.RecipientCode == "") {
+		return messaging.Permanent(fmt.Errorf("incomplete payload for %s event", p.RoutingKey))
+	}
+
+	return h.repo.RestorePayout(ctx, &repo.PayoutReversal{
+		DriverID:      payload.DriverID,
+		RecipientCode: payload.RecipientCode,
+		Amount:        payload.Amount,
+		Reference:     payload.Reference,
+	})
 }
 
 func (h *DriverEventsHandler) HandleDriverUpdate(ctx context.Context, p messaging.AmqpDeliveryPayload) error {

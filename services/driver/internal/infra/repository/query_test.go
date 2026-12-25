@@ -80,6 +80,24 @@ func TestPayoutConfirmationUpdate(t *testing.T) {
 	}
 }
 
+func TestPayoutReversalUpdateAppliesOncePerReference(t *testing.T) {
+	driverID := bson.NewObjectID()
+	filter, update, err := payoutReversalUpdate(&PayoutReversal{DriverID: driverID.Hex(), Amount: 500, Reference: "txn"}, time.Unix(0, 0))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if want := (bson.M{"_id": driverID, "reversed_payouts": bson.M{"$ne": "txn"}}); !reflect.DeepEqual(filter, want) {
+		t.Fatalf("expected filter %v, got %v", want, filter)
+	}
+	if want := (bson.M{"pending_payout": int64(500)}); !reflect.DeepEqual(update["$inc"], want) {
+		t.Fatalf("expected %v, got %v", want, update["$inc"])
+	}
+	if want := (bson.M{"reversed_payouts": "txn"}); !reflect.DeepEqual(update["$push"], want) {
+		t.Fatalf("expected %v, got %v", want, update["$push"])
+	}
+}
+
 func hasInt32Zero(v any) bool {
 	switch x := v.(type) {
 	case bson.D:
