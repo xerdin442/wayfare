@@ -3,6 +3,7 @@ package repo
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -26,6 +27,14 @@ type DriverUpdateData struct {
 	BalanceDelta            int64
 	ReturnsDelta            int64
 	OutstandingReturnsReset bool
+}
+
+// PayoutConfirmation describes a payout that reached the driver's bank.
+type PayoutConfirmation struct {
+	DriverID      string
+	RecipientCode string // identifies the driver when a payout has no driver ID
+	Amount        int64  // amount taken from pending_payout, including the transfer fee
+	PayoutSeq     *int64 // nil for payouts created before they were numbered
 }
 
 func NewDriverRepository(db *mongo.Database) *DriverRepository {
@@ -296,6 +305,57 @@ func (r *DriverRepository) GetDriversForPayout(ctx context.Context) ([]*models.D
 	return drivers, nil
 }
 
+// payoutConfirmationUpdate takes the paid amount off the pending payout instead of
+// zeroing it, because a rollover may have added new earnings since the transfer was
+// sent. Matching on payout_seq makes a repeated confirmation a no-op.
+func payoutConfirmationUpdate(c *PayoutConfirmation, now time.Time) (filter, update bson.M, err error) {
+	filter = bson.M{"transfer_recipient_code": c.RecipientCode}
+	if c.DriverID != "" {
+		driverID, err := bson.ObjectIDFromHex(c.DriverID)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid driver ID %q: %w", c.DriverID, err)
+		}
+		filter = bson.M{"_id": driverID}
+	}
+
+	if c.PayoutSeq != nil {
+		filter["payout_seq"] = *c.PayoutSeq
+		if *c.PayoutSeq == 0 {
+			// Drivers created before payouts were numbered have no payout_seq
+			filter["payout_seq"] = bson.M{"$in": bson.A{int64(0), nil}}
+		}
+	}
+
+	update = bson.M{
+		"$inc": bson.M{"pending_payout": -c.Amount, "payout_seq": int64(1)},
+		"$set": bson.M{"updated_at": now},
+	}
+
+	return filter, update, nil
+}
+
+func (r *DriverRepository) ConfirmPayout(ctx context.Context, c *PayoutConfirmation) error {
+	filter, update, err := payoutConfirmationUpdate(c, time.Now())
+	if err != nil {
+		return err
+	}
+
+	result, err := r.driverColl.UpdateOne(ctx, filter, update)
+	if err != nil {
+		log.Error().Err(err).Str("collection", "drivers").Msg("Database update error")
+		return err
+	}
+	if result.MatchedCount == 0 {
+		log.Warn().
+			Str("driver_id", c.DriverID).
+			Str("recipient_code", c.RecipientCode).
+			Msg("Payout is already confirmed or its driver does not exist")
+	}
+
+	return nil
+}
+
+// ResetPendingPayout handles confirmations that don't say how much was paid.
 func (r *DriverRepository) ResetPendingPayout(ctx context.Context, recipientCode string) error {
 	filter := bson.M{"transfer_recipient_code": recipientCode}
 	update := bson.M{

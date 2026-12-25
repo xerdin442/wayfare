@@ -36,6 +36,50 @@ func TestResetBalancesPipelineNetsReturnsAgainstBalance(t *testing.T) {
 	}
 }
 
+func TestPayoutConfirmationUpdate(t *testing.T) {
+	driverID := bson.NewObjectID()
+	zero, seven := int64(0), int64(7)
+
+	tests := []struct {
+		name   string
+		c      PayoutConfirmation
+		filter bson.M
+	}{
+		{
+			name:   "numbered payout matches its driver and number",
+			c:      PayoutConfirmation{DriverID: driverID.Hex(), RecipientCode: "RCP", Amount: 500, PayoutSeq: &seven},
+			filter: bson.M{"_id": driverID, "payout_seq": seven},
+		},
+		{
+			name:   "first payout matches drivers without a number",
+			c:      PayoutConfirmation{DriverID: driverID.Hex(), Amount: 500, PayoutSeq: &zero},
+			filter: bson.M{"_id": driverID, "payout_seq": bson.M{"$in": bson.A{int64(0), nil}}},
+		},
+		{
+			name:   "older payout falls back to the recipient code",
+			c:      PayoutConfirmation{RecipientCode: "RCP", Amount: 500},
+			filter: bson.M{"transfer_recipient_code": "RCP"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			filter, update, err := payoutConfirmationUpdate(&tt.c, time.Unix(0, 0))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(filter, tt.filter) {
+				t.Fatalf("expected filter %v, got %v", tt.filter, filter)
+			}
+
+			inc := bson.M{"pending_payout": int64(-500), "payout_seq": int64(1)}
+			if !reflect.DeepEqual(update["$inc"], inc) {
+				t.Fatalf("expected %v, got %v", inc, update["$inc"])
+			}
+		})
+	}
+}
+
 func hasInt32Zero(v any) bool {
 	switch x := v.(type) {
 	case bson.D:

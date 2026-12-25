@@ -17,6 +17,14 @@ type stubDriverRepo struct {
 	getEligible func(ctx context.Context, ids []string, slug types.CarPackage) ([]string, error)
 	update      func(ctx context.Context, id string, data *repo.DriverUpdateData) error
 	reset       func(ctx context.Context, recipientCode string) error
+	confirm     func(ctx context.Context, c *repo.PayoutConfirmation) error
+}
+
+func (s *stubDriverRepo) ConfirmPayout(ctx context.Context, c *repo.PayoutConfirmation) error {
+	if s.confirm == nil {
+		panic("unexpected ConfirmPayout")
+	}
+	return s.confirm(ctx, c)
 }
 
 func (s *stubDriverRepo) GetDriverByID(ctx context.Context, id string) (*models.DriverModel, error) {
@@ -153,6 +161,33 @@ func TestCalculateDriverDeltas(t *testing.T) {
 			t.Fatal("status-only updates must not record fare analytics")
 		}
 	})
+}
+
+func TestHandleDriverUpdateConfirmsPayoutAmount(t *testing.T) {
+	var got *repo.PayoutConfirmation
+	h := &DriverEventsHandler{
+		// No reset function: a confirmation with an amount must not zero the payout.
+		repo: &stubDriverRepo{
+			confirm: func(_ context.Context, c *repo.PayoutConfirmation) error {
+				got = c
+				return nil
+			},
+		},
+	}
+
+	seq := int64(2)
+	if err := h.HandleDriverUpdate(context.Background(), driverUpdateDelivery(t, messaging.DriverUpdateQueuePayload{
+		DriverID:      "driver-1",
+		RecipientCode: "RCP_123",
+		PayoutAmount:  500000,
+		PayoutSeq:     &seq,
+	})); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if got == nil || got.DriverID != "driver-1" || got.RecipientCode != "RCP_123" || got.Amount != 500000 || got.PayoutSeq == nil || *got.PayoutSeq != 2 {
+		t.Fatalf("unexpected confirmation: %+v", got)
+	}
 }
 
 func TestHandleDriverUpdatePayoutResetDoesNotNeedDriverID(t *testing.T) {
