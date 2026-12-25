@@ -20,7 +20,7 @@ type AnalyticsConfig struct {
 }
 
 func SetupProvider(ctx context.Context, cfg *AnalyticsConfig) (driver.Conn, error) {
-	conn, _ := clickhouse.Open(&clickhouse.Options{
+	conn, err := clickhouse.Open(&clickhouse.Options{
 		Addr: []string{cfg.ConnectionUri},
 		Auth: clickhouse.Auth{
 			Database: "wayfare",
@@ -36,24 +36,40 @@ func SetupProvider(ctx context.Context, cfg *AnalyticsConfig) (driver.Conn, erro
 			Method: clickhouse.CompressionLZ4,
 		},
 	})
+	if err != nil {
+		return nil, fmt.Errorf("invalid analytics provider config: %w", err)
+	}
+
+	const maxAttempts = 8
+	wait := time.Second
 
 	var pingErr error
-	for range 10 {
-		pingErr = conn.Ping(ctx)
-		if pingErr == nil {
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if pingErr = conn.Ping(ctx); pingErr == nil {
+			break
+		}
+		if attempt == maxAttempts {
 			break
 		}
 
-		log.Warn().Msg("Waiting for analytics provider...")
-		time.Sleep(time.Second * 20)
+		log.Warn().Err(pingErr).Int("attempt", attempt).Msg("Waiting for analytics provider...")
+		select {
+		case <-ctx.Done():
+			conn.Close()
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
+		wait = min(wait*2, 10*time.Second)
 	}
 
 	if pingErr != nil {
-		return nil, fmt.Errorf("failed to connect to analytics provider after 10 attempts. %v", pingErr)
+		conn.Close()
+		return nil, fmt.Errorf("failed to connect to analytics provider after %d attempts: %w", maxAttempts, pingErr)
 	}
 
 	if err := models.CreateAnalyticsTable(ctx, conn); err != nil {
-		return nil, fmt.Errorf("failed to create analytics table: %v", err)
+		conn.Close()
+		return nil, fmt.Errorf("failed to create analytics table: %w", err)
 	}
 
 	return conn, nil

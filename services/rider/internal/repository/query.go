@@ -85,6 +85,10 @@ func (r *RiderRepository) CreateRiderAccount(ctx context.Context, details *pb.Si
 
 	_, err = r.riderColl.InsertOne(ctx, rider)
 	if err != nil {
+		// A concurrent signup with the same email lost the race to the unique index
+		if models.IsDuplicateEmail(err) {
+			return nil, util.ErrEmailTaken
+		}
 		log.Error().Err(err).Str("collection", "riders").Msg("Database insert error")
 		return nil, err
 	}

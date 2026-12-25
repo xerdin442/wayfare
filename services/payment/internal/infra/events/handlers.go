@@ -216,14 +216,9 @@ func (h *PaymentEventsHandler) publishDriverUpdate(ctx context.Context, p messag
 }
 
 func (h *PaymentEventsHandler) HandleWebhook(ctx context.Context, p messaging.AmqpDeliveryPayload) error {
-	var msg messaging.AmqpMessage
-	if err := json.Unmarshal(p.Body, &msg); err != nil {
-		return fmt.Errorf("failed to unmarshal message from %s event: %v", p.RoutingKey, err)
-	}
-
 	var payload messaging.PaymentWebhookPayload
-	if err := json.Unmarshal(msg.Data, &payload); err != nil {
-		return fmt.Errorf("failed to unmarshal payload from %s event: %v", p.RoutingKey, err)
+	if err := messaging.DecodePayload(p, &payload); err != nil {
+		return err
 	}
 
 	switch {
@@ -233,7 +228,7 @@ func (h *PaymentEventsHandler) HandleWebhook(ctx context.Context, p messaging.Am
 		return h.handleFlutterwaveWebhook(ctx, payload.FlutterwaveWebhook)
 	default:
 		log.Warn().Str("provider", string(payload.Provider)).Msg("Webhook received from unknown payment provider")
-		return fmt.Errorf("unknown payment provider or missing webhook: %s", payload.Provider)
+		return messaging.Permanent(fmt.Errorf("unknown payment provider or missing webhook: %s", payload.Provider))
 	}
 }
 
@@ -412,14 +407,9 @@ func (h *PaymentEventsHandler) settleCharge(
 }
 
 func (h *PaymentEventsHandler) HandleCashPayment(ctx context.Context, p messaging.AmqpDeliveryPayload) error {
-	var msg messaging.AmqpMessage
-	if err := json.Unmarshal(p.Body, &msg); err != nil {
-		return fmt.Errorf("failed to unmarshal message from %s event: %v", p.RoutingKey, err)
-	}
-
 	var payload messaging.CashPaymentPayload
-	if err := json.Unmarshal(msg.Data, &payload); err != nil {
-		return fmt.Errorf("failed to unmarshal payload from %s event: %v", p.RoutingKey, err)
+	if err := messaging.DecodePayload(p, &payload); err != nil {
+		return err
 	}
 
 	// Idempotent processing to skip trips that are already paid
@@ -468,14 +458,9 @@ func (h *PaymentEventsHandler) HandleCashPayment(ctx context.Context, p messagin
 }
 
 func (h *PaymentEventsHandler) HandleDriverPayout(ctx context.Context, p messaging.AmqpDeliveryPayload) error {
-	var msg messaging.AmqpMessage
-	if err := json.Unmarshal(p.Body, &msg); err != nil {
-		return fmt.Errorf("failed to unmarshal message from %s event: %v", p.RoutingKey, err)
-	}
-
 	var payoutPayload messaging.DriverPayoutPayload
-	if err := json.Unmarshal(msg.Data, &payoutPayload); err != nil {
-		return fmt.Errorf("failed to unmarshal payload from %s event: %v", p.RoutingKey, err)
+	if err := messaging.DecodePayload(p, &payoutPayload); err != nil {
+		return err
 	}
 
 	// Check payment gateway status

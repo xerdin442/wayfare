@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 
 	"github.com/xerdin442/wayfare/shared/models"
 	pb "github.com/xerdin442/wayfare/shared/pkg"
@@ -12,6 +13,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+const errInvalidCredentials = "invalid email or password"
 
 type driverRepository interface {
 	GetDriverByID(ctx context.Context, driverId string) (*models.DriverModel, error)
@@ -73,12 +76,15 @@ func (s *DriverService) Login(ctx context.Context, req *pb.LoginRequest) (*pb.Au
 		return nil, status.Error(codes.Internal, "internal server error")
 	}
 
+	// An unknown email and a wrong password get the same error, and take the same
+	// bcrypt time, so a login attempt doesn't reveal which emails are registered
 	if existingDriver == nil {
-		return nil, status.Error(codes.NotFound, "invalid email address")
+		util.CompareDummyPassword(req.Password)
+		return nil, status.Error(codes.Unauthenticated, errInvalidCredentials)
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(existingDriver.Password), []byte(req.Password)); err != nil {
-		return nil, status.Error(codes.Unauthenticated, "Incorrect password")
+		return nil, status.Error(codes.Unauthenticated, errInvalidCredentials)
 	}
 
 	return &pb.AuthResponse{
@@ -115,6 +121,9 @@ func (s *DriverService) Signup(ctx context.Context, req *pb.SignupDriverRequest)
 
 	driver, err := s.repo.CreateDriverAccount(ctx, req)
 	if err != nil {
+		if errors.Is(err, util.ErrEmailTaken) {
+			return nil, status.Error(codes.AlreadyExists, "Driver already exists with this email")
+		}
 		return nil, status.Error(codes.Internal, "internal server error")
 	}
 

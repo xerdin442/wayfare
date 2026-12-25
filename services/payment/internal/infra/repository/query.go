@@ -34,24 +34,16 @@ type CreateTransactionData struct {
 }
 
 func NewPaymentRepository(db *mongo.Database) *PaymentRepository {
-	tripCollection, err := models.CreateTripsColelction(db, "trips")
-	if err != nil {
-		log.Fatal().Err(err).Msg("Failed to create trips collection")
-	}
-
-	driverCollection, err := models.CreateDriversCollection(db, "drivers")
-	if err != nil {
-		log.Fatal().Err(err).Msg("Failed to create drivers collection")
-	}
-
+	// Trips and drivers are owned, and their validators and indexes maintained, by
+	// the trip and driver services
 	txnCollection, err := models.CreateTransactionsCollection(db, "transactions")
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to create transactions collection")
 	}
 
 	return &PaymentRepository{
-		tripColl:   tripCollection,
-		driverColl: driverCollection,
+		tripColl:   db.Collection("trips"),
+		driverColl: db.Collection("drivers"),
 		txnColl:    txnCollection,
 	}
 }

@@ -176,8 +176,12 @@ func TestRiderLogin_NotFound(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error")
 	}
-	if riderGrpcCode(err) != codes.NotFound {
-		t.Fatalf("expected NotFound, got %v", riderGrpcCode(err))
+	// Must be indistinguishable from a wrong password (RID-02)
+	if riderGrpcCode(err) != codes.Unauthenticated {
+		t.Fatalf("expected Unauthenticated, got %v", riderGrpcCode(err))
+	}
+	if msg := status.Convert(err).Message(); msg != errInvalidCredentials {
+		t.Fatalf("expected the generic credentials message, got %q", msg)
 	}
 }
 
@@ -318,4 +322,44 @@ func TestRiderSignup_CreateError(t *testing.T) {
 
 func TestRiderServiceInterface(t *testing.T) {
 	var _ pb.RiderServiceServer = (*RiderService)(nil)
+}
+
+func TestRiderLogin_WrongPasswordUsesGenericMessage(t *testing.T) {
+	r := validRiderModel()
+	svc := &RiderService{
+		repo: &riderRepoStub{
+			getByEmailFn: func(ctx context.Context, email string) (*models.RiderModel, error) {
+				return r, nil
+			},
+		},
+	}
+
+	_, err := svc.Login(context.Background(), &pb.LoginRequest{Email: r.Email, Password: "wrongpassword"})
+	if msg := status.Convert(err).Message(); msg != errInvalidCredentials {
+		t.Fatalf("expected the generic credentials message, got %q", msg)
+	}
+}
+
+// RID-01: two signups can both pass the email check; the loser of the insert race
+// must get AlreadyExists, not Internal
+func TestRiderSignup_ConcurrentDuplicateEmail(t *testing.T) {
+	svc := &RiderService{
+		repo: &riderRepoStub{
+			getByEmailFn: func(ctx context.Context, email string) (*models.RiderModel, error) {
+				return nil, nil
+			},
+			createFn: func(ctx context.Context, req *pb.SignupRiderRequest) (*models.RiderModel, error) {
+				return nil, util.ErrEmailTaken
+			},
+		},
+	}
+
+	_, err := svc.Signup(context.Background(), &pb.SignupRiderRequest{
+		Name:     "Jane Rider",
+		Email:    "rider@test.com",
+		Password: "password123",
+	})
+	if riderGrpcCode(err) != codes.AlreadyExists {
+		t.Fatalf("expected AlreadyExists, got %v", riderGrpcCode(err))
+	}
 }

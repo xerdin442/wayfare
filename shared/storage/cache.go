@@ -30,13 +30,17 @@ func InitCache(ctx context.Context, uri string) *redis.Client {
 	// Ping Redis to ensure connection is alive
 	var pingErr error
 	for range 3 {
-		pingErr = cache.Ping(context.Background()).Err()
+		pingErr = cache.Ping(ctx).Err()
 		if pingErr == nil {
 			break
 		}
 
 		log.Warn().Msg("Waiting for Redis...")
-		time.Sleep(time.Second * 2)
+		select {
+		case <-ctx.Done():
+			log.Fatal().Err(ctx.Err()).Msg("Shutdown requested while waiting for Redis")
+		case <-time.After(2 * time.Second):
+		}
 	}
 
 	if pingErr != nil {

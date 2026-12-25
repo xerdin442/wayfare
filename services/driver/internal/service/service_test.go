@@ -254,8 +254,12 @@ func TestDriverLogin_NotFound(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error")
 	}
-	if grpcCode(err) != codes.NotFound {
-		t.Fatalf("expected NotFound, got %v", grpcCode(err))
+	// Must be indistinguishable from a wrong password
+	if grpcCode(err) != codes.Unauthenticated {
+		t.Fatalf("expected Unauthenticated, got %v", grpcCode(err))
+	}
+	if msg := status.Convert(err).Message(); msg != errInvalidCredentials {
+		t.Fatalf("expected the generic credentials message, got %q", msg)
 	}
 }
 
@@ -453,5 +457,29 @@ func TestDriverSignup_InvalidDriverID(t *testing.T) {
 	})
 	if status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("expected InvalidArgument, got %v", err)
+	}
+}
+
+// Two signups can both pass the email check; the loser of the insert race must get
+// AlreadyExists, not Internal
+func TestDriverSignup_ConcurrentDuplicateEmail(t *testing.T) {
+	svc := &DriverService{
+		repo: &driverRepoStub{
+			getByEmailFn: func(ctx context.Context, email string) (*models.DriverModel, error) {
+				return nil, nil
+			},
+			createFn: func(ctx context.Context, req *pb.SignupDriverRequest) (*models.DriverModel, error) {
+				return nil, util.ErrEmailTaken
+			},
+		},
+	}
+
+	_, err := svc.Signup(context.Background(), &pb.SignupDriverRequest{
+		Name:     "John Driver",
+		Email:    "driver@test.com",
+		Password: "password123",
+	})
+	if grpcCode(err) != codes.AlreadyExists {
+		t.Fatalf("expected AlreadyExists, got %v", grpcCode(err))
 	}
 }

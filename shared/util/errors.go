@@ -24,4 +24,7 @@ var (
 	ErrEmptyWebhookPayload     = errors.New("empty webhook payload")
 	ErrClientClosed            = errors.New("websocket client is closed")
 	ErrSlowClient              = errors.New("websocket client is not keeping up with messages")
+	ErrEmailTaken              = errors.New("an account already exists with this email")
+	ErrBusClosed               = errors.New("message bus is closed")
+	ErrChannelClosed           = errors.New("delivery channel closed by the broker")
 )

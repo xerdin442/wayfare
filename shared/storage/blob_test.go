@@ -85,3 +85,20 @@ func TestParseImageMimetype_RewindsFile(t *testing.T) {
 		t.Fatalf("expected the file to be rewound to the start, read %q (err %v)", first, err)
 	}
 }
+
+func TestCloudinaryClient_IsReused(t *testing.T) {
+	cfg := &FileUploadConfig{CloudName: "demo", ApiKey: "key", CloudSecret: "secret"}
+
+	first, err := cfg.cloudinaryClient()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	second, err := cfg.cloudinaryClient()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if first != second {
+		t.Fatal("expected the Cloudinary client to be built once and reused")
+	}
+}

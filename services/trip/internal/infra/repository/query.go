@@ -52,17 +52,17 @@ func NewTripRepository(db *mongo.Database) *TripRepository {
 		log.Fatal().Err(err).Msg("Failed to create regions collection")
 	}
 
-	pricingCollection, err := models.CreatePricingColelction(db, "pricing")
+	pricingCollection, err := models.CreatePricingCollection(db, "pricing")
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to create pricing collection")
 	}
 
-	rideFareCollection, err := models.CreateRideFaresColelction(db, "ride_fares")
+	rideFareCollection, err := models.CreateRideFaresCollection(db, "ride_fares")
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to create ride_fares collection")
 	}
 
-	tripCollection, err := models.CreateTripsColelction(db, "trips")
+	tripCollection, err := models.CreateTripsCollection(db, "trips")
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to create trips collection")
 	}

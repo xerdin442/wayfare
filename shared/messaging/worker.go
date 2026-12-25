@@ -64,7 +64,7 @@ func (c *EventWorker) Start(ctx context.Context) error {
 	return c.bus.ConsumeMessages(ctx, c.queue, func(ctx context.Context, msg amqp.Delivery) error {
 		handler, ok := c.resolveHandler(msg.RoutingKey)
 		if !ok {
-			return fmt.Errorf("no handler registered for %s event", msg.RoutingKey)
+			return Permanent(fmt.Errorf("no handler registered for %s event", msg.RoutingKey))
 		}
 
 		return handler(ctx, AmqpDeliveryPayload{

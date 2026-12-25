@@ -3,6 +3,7 @@ package retry
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -39,5 +40,32 @@ func TestWithBackoffReturnsContextError(t *testing.T) {
 
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context cancellation, got %v", err)
+	}
+}
+
+func TestWithBackoffStopsOnPermanentError(t *testing.T) {
+	cfg := &RetryConfig{MaxRetries: 3, InitialWait: time.Millisecond, MaxWait: time.Millisecond}
+	cause := errors.New("malformed payload")
+	var attempts int
+
+	err := WithBackoff(context.Background(), cfg, func() error {
+		attempts++
+		return fmt.Errorf("handler: %w", Permanent(cause))
+	})
+
+	if attempts != 1 {
+		t.Fatalf("expected a permanent error to stop after 1 attempt, got %d", attempts)
+	}
+	if !IsPermanent(err) || !errors.Is(err, cause) {
+		t.Fatalf("expected the permanent error to be returned with its cause, got %v", err)
+	}
+}
+
+func TestPermanentNil(t *testing.T) {
+	if Permanent(nil) != nil {
+		t.Fatal("expected Permanent(nil) to be nil")
+	}
+	if IsPermanent(errors.New("transient")) {
+		t.Fatal("expected an unmarked error not to be permanent")
 	}
 }

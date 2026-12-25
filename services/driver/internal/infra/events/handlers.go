@@ -99,20 +99,15 @@ func calculateDriverDeltas(payload messaging.DriverUpdateQueuePayload, driverSpl
 }
 
 func (h *DriverEventsHandler) FindAndAssignDriver(ctx context.Context, p messaging.AmqpDeliveryPayload) error {
-	var msg messaging.AmqpMessage
-	if err := json.Unmarshal(p.Body, &msg); err != nil {
-		return fmt.Errorf("failed to unmarshal message from %s event: %v", p.RoutingKey, err)
-	}
-
 	var payload messaging.AssignDriverQueuePayload
-	if err := json.Unmarshal(msg.Data, &payload); err != nil {
-		return fmt.Errorf("failed to unmarshal payload from %s event: %v", p.RoutingKey, err)
+	if err := messaging.DecodePayload(p, &payload); err != nil {
+		return err
 	}
 
 	// Send malformed trip to DLQ
 	geometry := payload.Trip.SelectedFare.Route.Geometry
 	if len(geometry) == 0 || geometry[0] == nil || len(geometry[0].Coordinates) == 0 || geometry[0].Coordinates[0] == nil {
-		return fmt.Errorf("trip %s has no pickup coordinates", payload.Trip.ID)
+		return messaging.Permanent(fmt.Errorf("trip %s has no pickup coordinates", payload.Trip.ID))
 	}
 
 	// Find available drivers within 5km of the trip request
@@ -297,14 +292,9 @@ func (h *DriverEventsHandler) releaseOffer(ctx context.Context, tripID, driverID
 }
 
 func (h *DriverEventsHandler) HandleDriverUpdate(ctx context.Context, p messaging.AmqpDeliveryPayload) error {
-	var msg messaging.AmqpMessage
-	if err := json.Unmarshal(p.Body, &msg); err != nil {
-		return fmt.Errorf("failed to unmarshal message from %s event: %v", p.RoutingKey, err)
-	}
-
 	var payload messaging.DriverUpdateQueuePayload
-	if err := json.Unmarshal(msg.Data, &payload); err != nil {
-		return fmt.Errorf("failed to unmarshal payload from %s event: %v", p.RoutingKey, err)
+	if err := messaging.DecodePayload(p, &payload); err != nil {
+		return err
 	}
 
 	// Payout confirmations only need the recipient code. Handling them before any

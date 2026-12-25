@@ -9,6 +9,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"slices"
+	"sync"
 
 	"github.com/cloudinary/cloudinary-go/v2"
 	"github.com/cloudinary/cloudinary-go/v2/api"
@@ -24,6 +25,18 @@ type FileUploadConfig struct {
 	CloudName   string
 	ApiKey      string
 	CloudSecret string
+
+	// The Cloudinary client is built on first use and reused for later uploads
+	clientOnce sync.Once
+	client     *cloudinary.Cloudinary
+	clientErr  error
+}
+
+func (cfg *FileUploadConfig) cloudinaryClient() (*cloudinary.Cloudinary, error) {
+	cfg.clientOnce.Do(func() {
+		cfg.client, cfg.clientErr = cloudinary.NewFromParams(cfg.CloudName, cfg.ApiKey, cfg.CloudSecret)
+	})
+	return cfg.client, cfg.clientErr
 }
 
 func isHEIC(header []byte) bool {
@@ -88,7 +101,7 @@ func uploadImage(ctx context.Context, cfg *FileUploadConfig, part *multipart.Fil
 }
 
 func upload(ctx context.Context, cfg *FileUploadConfig, file any, path string, deliveryType api.DeliveryType) (*uploader.UploadResult, error) {
-	cld, err := cloudinary.NewFromParams(cfg.CloudName, cfg.ApiKey, cfg.CloudSecret)
+	cld, err := cfg.cloudinaryClient()
 	if err != nil {
 		return nil, fmt.Errorf("failed to init cloudinary instance: %v", err)
 	}

@@ -175,6 +175,10 @@ func (r *DriverRepository) CreateDriverAccount(ctx context.Context, details *pb.
 	}
 
 	if _, err := r.driverColl.InsertOne(ctx, driver); err != nil {
+		// A concurrent signup with the same email lost the race to the unique index
+		if models.IsDuplicateEmail(err) {
+			return nil, util.ErrEmailTaken
+		}
 		log.Error().Err(err).Str("collection", "drivers").Msg("Database insert error")
 		return nil, err
 	}
@@ -196,7 +200,7 @@ func (r *DriverRepository) UpdateDriverDetails(ctx context.Context, driverId str
 	incFields := bson.M{}
 
 	if data.TripCountUpdate {
-		incFields["total_completed_trips"] = 1
+		incFields["total_completed_trips"] = int32(1)
 	}
 	if data.BalanceDelta != 0 {
 		incFields["available_balance"] = data.BalanceDelta

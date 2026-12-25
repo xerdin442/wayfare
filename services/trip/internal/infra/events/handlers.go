@@ -30,18 +30,13 @@ func NewTripEventsHandler(r *repo.TripRepository, b messaging.MessageBus) *TripE
 }
 
 func (h *TripEventsHandler) HandleTripUpdate(ctx context.Context, p messaging.AmqpDeliveryPayload) error {
-	var msg messaging.AmqpMessage
-	if err := json.Unmarshal(p.Body, &msg); err != nil {
-		return fmt.Errorf("failed to unmarshal message from %s event: %v", p.RoutingKey, err)
-	}
-
 	var payload messaging.TripUpdateQueuePayload
-	if err := json.Unmarshal(msg.Data, &payload); err != nil {
-		return fmt.Errorf("failed to unmarshal payload from %s event: %v", p.RoutingKey, err)
+	if err := messaging.DecodePayload(p, &payload); err != nil {
+		return err
 	}
 
 	if payload.Rating < 0 || payload.Rating > 5 {
-		return fmt.Errorf("invalid rating %d for %s event", payload.Rating, p.RoutingKey)
+		return messaging.Permanent(fmt.Errorf("invalid rating %d for %s event", payload.Rating, p.RoutingKey))
 	}
 
 	updateData, completed, err := buildTripUpdate(messaging.AmqpEvent(p.RoutingKey), &payload)
@@ -185,11 +180,11 @@ func buildTripUpdate(event messaging.AmqpEvent, payload *messaging.TripUpdateQue
 		return base, true, nil
 	case messaging.TripCmdRated:
 		if payload.Rating < 1 || payload.Rating > 5 {
-			return nil, false, fmt.Errorf("invalid rating %d for %s event", payload.Rating, event)
+			return nil, false, messaging.Permanent(fmt.Errorf("invalid rating %d for %s event", payload.Rating, event))
 		}
 		base.AllowedFrom = []types.TripStatus{types.TripStatusCompleted}
 	default:
-		return nil, false, fmt.Errorf("unknown event type received in trip update queue: %s", event)
+		return nil, false, messaging.Permanent(fmt.Errorf("unknown event type received in trip update queue: %s", event))
 	}
 
 	return base, false, nil

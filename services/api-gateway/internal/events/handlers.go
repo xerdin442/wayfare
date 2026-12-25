@@ -25,14 +25,15 @@ func NewGatewayEventsHandler(c *base.Config) *GatewayEventsHandler {
 }
 
 func (h *GatewayEventsHandler) HandleOutgoingWebsocketMessages(ctx context.Context, p messaging.AmqpDeliveryPayload) error {
+	// Decoded in two steps because a forwarded push reuses the encoded data
 	var msg messaging.AmqpMessage
 	if err := json.Unmarshal(p.Body, &msg); err != nil {
-		return fmt.Errorf("failed to unmarshal message from gateway queue: %v", err)
+		return messaging.Permanent(fmt.Errorf("failed to unmarshal message from gateway queue: %w", err))
 	}
 
 	var payload contracts.WebsocketMessage
 	if err := json.Unmarshal(msg.Data, &payload); err != nil {
-		return fmt.Errorf("failed to unmarshal payload from %s event: %v", p.RoutingKey, err)
+		return messaging.Permanent(fmt.Errorf("failed to unmarshal payload from %s event: %w", p.RoutingKey, err))
 	}
 
 	userId := strings.TrimPrefix(p.RoutingKey, "user.")

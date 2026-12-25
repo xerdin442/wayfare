@@ -2,7 +2,6 @@ package analytics
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
@@ -18,18 +17,11 @@ func NewAnalyticsEventHandler(conn clickhouse.Conn) *AnalyticsEventHandler {
 }
 
 func (h *AnalyticsEventHandler) HandleAnalyticsEvent(ctx context.Context, p messaging.AmqpDeliveryPayload) error {
-	var msg messaging.AmqpMessage
-	if err := json.Unmarshal(p.Body, &msg); err != nil {
-		return fmt.Errorf("failed to unmarshal message from %s event: %v", p.RoutingKey, err)
-	}
-
 	var payload messaging.AnalyticsQueuePayload
-	if err := json.Unmarshal(msg.Data, &payload); err != nil {
-		return fmt.Errorf("failed to unmarshal payload from %s event: %v", p.RoutingKey, err)
+	if err := messaging.DecodePayload(p, &payload); err != nil {
+		return err
 	}
 	e := payload.Event
-
-	ctx = clickhouse.Context(ctx, clickhouse.WithAsync(false))
 
 	insertQuery := `
 		INSERT INTO trip_events (

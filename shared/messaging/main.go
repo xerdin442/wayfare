@@ -3,79 +3,193 @@ package messaging
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
+	"sync"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/rs/zerolog/log"
 	"github.com/xerdin442/wayfare/shared/retry"
 	"github.com/xerdin442/wayfare/shared/tracing"
+	"github.com/xerdin442/wayfare/shared/util"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
 
+const (
+	// publishConfirmTimeout bounds how long a publish waits for the broker's confirm.
+	publishConfirmTimeout = 10 * time.Second
+
+	// Consumer resubscription backoff after the connection or channel drops.
+	consumeRetryInitialWait = 1 * time.Second
+	consumeRetryMaxWait     = 30 * time.Second
+)
+
+// RabbitMQ shares one connection, redialled when it drops. Publishes go through a
+// dedicated confirm-mode channel, and each consumer opens its own channel, so a
+// channel-level error in one doesn't stop the others.
 type RabbitMQ struct {
+	uri    string
+	tracer trace.Tracer
+
+	mu      sync.Mutex
 	conn    *amqp.Connection
-	channel *amqp.Channel
-	tracer  trace.Tracer
+	pubCh   *amqp.Channel
+	closing bool
 }
 
 func NewRabbitMQ(uri string) *RabbitMQ {
-	_, err := amqp.ParseURI(uri)
-	if err != nil {
+	if _, err := amqp.ParseURI(uri); err != nil {
 		log.Fatal().Err(err).Msg("Invalid AMQP connection URI")
 	}
 
-	var conn *amqp.Connection
-	var dialErr error
+	rmq := &RabbitMQ{
+		uri:    uri,
+		tracer: tracing.GetTracer("rabbitmq"),
+	}
 
+	var connErr error
 	for range 20 {
-		conn, dialErr = amqp.Dial(uri)
-		if dialErr == nil {
+		if _, connErr = rmq.connection(); connErr == nil {
 			break
 		}
 
-		log.Warn().Err(dialErr).Msg("Waiting for RabbitMQ...")
+		log.Warn().Err(connErr).Msg("Waiting for RabbitMQ...")
 		time.Sleep(10 * time.Second)
 	}
 
-	if dialErr != nil {
-		log.Fatal().Err(dialErr).Msg("Failed to connect to RabbitMQ")
-	}
-
-	ch, err := conn.Channel()
-	if err != nil {
-		conn.Close()
-		log.Fatal().Err(err).Msg("Failed to create messaging channel")
-	}
-
-	rmq := &RabbitMQ{
-		conn:    conn,
-		channel: ch,
-		tracer:  tracing.GetTracer("rabbitmq"),
-	}
-
-	if err := rmq.setupExchangesAndQueues(); err != nil {
-		rmq.Close()
-		log.Fatal().Err(err).Msg("Failed to setup exchanges and queues")
+	if connErr != nil {
+		log.Fatal().Err(connErr).Msg("Failed to connect to RabbitMQ")
 	}
 
 	return rmq
 }
 
+// connection returns the live connection, dialling a new one (and redeclaring the
+// topology) if the previous one has closed. It makes a single attempt: callers own
+// the retry policy, so the lock is never held across a backoff.
+func (r *RabbitMQ) connection() (*amqp.Connection, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.closing {
+		return nil, util.ErrBusClosed
+	}
+	if r.conn != nil && !r.conn.IsClosed() {
+		return r.conn, nil
+	}
+
+	conn, err := amqp.Dial(r.uri)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to RabbitMQ: %w", err)
+	}
+
+	ch, err := conn.Channel()
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("failed to open setup channel: %w", err)
+	}
+	defer ch.Close()
+
+	if err := setupExchangesAndQueues(ch); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("failed to setup exchanges and queues: %w", err)
+	}
+
+	if r.conn != nil {
+		log.Info().Msg("Reconnected to RabbitMQ")
+	}
+	r.conn = conn
+	r.pubCh = nil
+
+	return conn, nil
+}
+
+// publishChannel returns the publishing channel in confirm-mode,
+// reopening it after a channel or connection failure.
+func (r *RabbitMQ) publishChannel() (*amqp.Channel, error) {
+	conn, err := r.connection()
+	if err != nil {
+		return nil, err
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.closing {
+		return nil, util.ErrBusClosed
+	}
+	if r.pubCh != nil && !r.pubCh.IsClosed() {
+		return r.pubCh, nil
+	}
+
+	ch, err := conn.Channel()
+	if err != nil {
+		return nil, fmt.Errorf("failed to open publishing channel: %w", err)
+	}
+	if err := ch.Confirm(false); err != nil {
+		ch.Close()
+		return nil, fmt.Errorf("failed to enable publisher confirms: %w", err)
+	}
+
+	r.pubCh = ch
+	return ch, nil
+}
+
+// ConsumeMessages consumes queueName until ctx is cancelled. If the connection or
+// channel drops, it resubscribes with backoff instead of returning, so a broker
+// restart doesn't leave the service running without consumers.
 func (r *RabbitMQ) ConsumeMessages(ctx context.Context, queueName AmqpQueue, handler func(context.Context, amqp.Delivery) error) error {
+	wait := consumeRetryInitialWait
+
+	for {
+		subscribed, err := r.consumeOnce(ctx, queueName, handler)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if subscribed {
+			wait = consumeRetryInitialWait
+		}
+
+		log.Warn().Err(err).Dur("retry_in", wait).Msgf("Consumer for %s queue stopped. Resubscribing...", queueName)
+
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(wait):
+		}
+
+		wait = min(wait*2, consumeRetryMaxWait)
+	}
+}
+
+// consumeOnce runs one subscription on its own channel. subscribed reports whether
+// the subscription started, which resets the caller's backoff.
+func (r *RabbitMQ) consumeOnce(ctx context.Context, queueName AmqpQueue, handler func(context.Context, amqp.Delivery) error) (subscribed bool, err error) {
+	conn, err := r.connection()
+	if err != nil {
+		return false, err
+	}
+
+	ch, err := conn.Channel()
+	if err != nil {
+		return false, fmt.Errorf("failed to open channel for %s queue: %w", queueName, err)
+	}
+	defer ch.Close()
+
 	// Ensure fair dispatch
-	err := r.channel.Qos(
+	if err := ch.Qos(
 		1,     // prefetchCount
 		0,     // prefetchSize
 		false, // global
-	)
-	if err != nil {
-		return fmt.Errorf("failed to set QoS for %s queue: %w", queueName, err)
+	); err != nil {
+		return false, fmt.Errorf("failed to set QoS for %s queue: %w", queueName, err)
 	}
 
-	msgs, err := r.channel.Consume(
+	msgs, err := ch.Consume(
 		string(queueName), // queue
 		"",                // consumer
 		false,             // auto-ack
@@ -85,7 +199,7 @@ func (r *RabbitMQ) ConsumeMessages(ctx context.Context, queueName AmqpQueue, han
 		nil,               // args
 	)
 	if err != nil {
-		return fmt.Errorf("failed to consume from %s queue: %w", queueName, err)
+		return false, fmt.Errorf("failed to consume from %s queue: %w", queueName, err)
 	}
 
 	// Process one message at a time. Cancelling the context stops the loop after
@@ -93,10 +207,10 @@ func (r *RabbitMQ) ConsumeMessages(ctx context.Context, queueName AmqpQueue, han
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return true, nil
 		case msg, ok := <-msgs:
 			if !ok {
-				return nil
+				return true, util.ErrChannelClosed
 			}
 			r.processDelivery(ctx, queueName, handler, msg)
 		}
@@ -118,41 +232,110 @@ func (r *RabbitMQ) processDelivery(parent context.Context, queueName AmqpQueue, 
 	)
 	defer span.End()
 
-	cfg := retry.DefaultConfig()
-	retryErr := retry.WithBackoff(ctx, cfg, func() error {
+	attempts := 0
+	retryErr := retry.WithBackoff(ctx, retry.DefaultConfig(), func() error {
+		attempts++
 		return handler(ctx, msg)
 	})
 
-	if retryErr != nil {
-		tracing.HandleError(span, retryErr)
-		log.Warn().Err(retryErr).Str("routing_key", string(msg.RoutingKey)).Msgf("Failed to consume message from %s queue", queueName)
-
-		// Attach failure details to trace context
-		headers := amqp.Table{}
-		if msg.Headers != nil {
-			headers = msg.Headers
+	if retryErr == nil {
+		// Acknowledge message only when handler succeeds
+		if ackErr := msg.Ack(false); ackErr != nil {
+			tracing.HandleError(span, ackErr)
+			log.Warn().Err(ackErr).Str("routing_key", msg.RoutingKey).Msg("Failed to Ack message")
 		}
-
-		headers["x-death-reason"] = retryErr.Error()
-		headers["x-origin-exchange"] = msg.Exchange
-		headers["x-origin-routing-key"] = msg.RoutingKey
-		headers["x-retry-count"] = cfg.MaxRetries
-		msg.Headers = headers
-
-		// Reject message without requeue and send to the DLQ
-		if err := msg.Reject(false); err != nil {
-			tracing.HandleError(span, err)
-			log.Warn().Err(err).Str("routing_key", string(msg.RoutingKey)).Msg("Failed to send message to DLQ")
-		}
-
 		return
 	}
 
-	// Acknowledge message only when handler succeeds
-	if ackErr := msg.Ack(false); ackErr != nil {
-		tracing.HandleError(span, ackErr)
-		log.Warn().Err(ackErr).Str("routing_key", string(msg.RoutingKey)).Msg("Failed to Ack message")
+	tracing.HandleError(span, retryErr)
+	log.Warn().Err(retryErr).
+		Str("routing_key", msg.RoutingKey).
+		Int("attempts", attempts).
+		Bool("permanent", retry.IsPermanent(retryErr)).
+		Msgf("Failed to consume message from %s queue", queueName)
+
+	// Publish to the DLX ourselves so the failure details travel with the message,
+	// then Ack the original. Rejecting would dead-letter it without these headers.
+	dlxErr := r.deadLetter(ctx, queueName, msg, retryErr, attempts)
+	if dlxErr == nil {
+		if ackErr := msg.Ack(false); ackErr != nil {
+			tracing.HandleError(span, ackErr)
+			log.Warn().Err(ackErr).Str("routing_key", msg.RoutingKey).Msg("Failed to Ack dead-lettered message")
+		}
+		return
 	}
+
+	tracing.HandleError(span, dlxErr)
+	log.Warn().Err(dlxErr).Str("routing_key", msg.RoutingKey).Msg("Failed to publish to DLX; rejecting instead")
+
+	// Fall back to the queue's broker-side dead-lettering, without failure details
+	if err := msg.Reject(false); err != nil {
+		tracing.HandleError(span, err)
+		log.Warn().Err(err).Str("routing_key", msg.RoutingKey).Msg("Failed to send message to DLQ")
+	}
+}
+
+// deadLetterHeaders copies the delivery's headers and adds the failure details.
+func deadLetterHeaders(queueName AmqpQueue, msg amqp.Delivery, cause error, attempts int) amqp.Table {
+	headers := make(amqp.Table, len(msg.Headers)+6)
+	maps.Copy(headers, msg.Headers)
+
+	headers["x-death-reason"] = cause.Error()
+	headers["x-origin-exchange"] = msg.Exchange
+	headers["x-origin-routing-key"] = msg.RoutingKey
+	headers["x-origin-queue"] = string(queueName)
+	headers["x-retry-count"] = int32(attempts)
+	headers["x-permanent-failure"] = retry.IsPermanent(cause)
+	headers["x-failed-at"] = time.Now().UTC().Format(time.RFC3339)
+
+	return headers
+}
+
+func (r *RabbitMQ) deadLetter(ctx context.Context, queueName AmqpQueue, msg amqp.Delivery, cause error, attempts int) error {
+	contentType := msg.ContentType
+	if contentType == "" {
+		contentType = "application/json"
+	}
+
+	return r.publish(ctx, DeadLetterExchange, msg.RoutingKey, amqp.Publishing{
+		ContentType:  contentType,
+		Body:         msg.Body,
+		DeliveryMode: amqp.Persistent,
+		Headers:      deadLetterHeaders(queueName, msg, cause, attempts),
+	})
+}
+
+// publish sends one message and waits for the broker to confirm it.
+func (r *RabbitMQ) publish(ctx context.Context, exchange AmqpExchange, routingKey string, payload amqp.Publishing) error {
+	ch, err := r.publishChannel()
+	if err != nil {
+		return err
+	}
+
+	confirmation, err := ch.PublishWithDeferredConfirmWithContext(ctx,
+		string(exchange), // exchange
+		routingKey,       // routing key
+		false,            // mandatory
+		false,            // immediate
+		payload,
+	)
+	if err != nil {
+		return err
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, publishConfirmTimeout)
+	defer cancel()
+
+	acked, err := confirmation.WaitContext(waitCtx)
+	if err != nil {
+		return fmt.Errorf("no publisher confirm: %w", err)
+	}
+	if !acked {
+		// A nack, or the channel closed before the broker confirmed
+		return errors.New("broker did not confirm the publish")
+	}
+
+	return nil
 }
 
 func (r *RabbitMQ) PublishMessage(ctx context.Context, exchange AmqpExchange, routingKey AmqpEvent, msg AmqpMessage) error {
@@ -169,27 +352,17 @@ func (r *RabbitMQ) PublishMessage(ctx context.Context, exchange AmqpExchange, ro
 		tracing.HandleError(span, err)
 		return fmt.Errorf("failed to marshal AMQP payload")
 	}
-	payload := amqp.Publishing{
-		ContentType:  "text/plain",
-		Body:         jsonMsg,
-		DeliveryMode: amqp.Persistent,
-	}
 
 	// Inject trace context into payload headers
-	if payload.Headers == nil {
-		payload.Headers = make(amqp.Table)
-	}
-	carrier := tracing.AmqpHeadersCarrier(payload.Headers)
+	carrier := tracing.AmqpHeadersCarrier(make(amqp.Table))
 	otel.GetTextMapPropagator().Inject(traceCtx, carrier)
-	payload.Headers = amqp.Table(carrier)
 
-	err = r.channel.PublishWithContext(traceCtx,
-		string(exchange),   // exchange
-		string(routingKey), // routing key
-		false,              // mandatory
-		false,              // immediate
-		payload,
-	)
+	err = r.publish(traceCtx, exchange, string(routingKey), amqp.Publishing{
+		ContentType:  "application/json",
+		Body:         jsonMsg,
+		DeliveryMode: amqp.Persistent,
+		Headers:      amqp.Table(carrier),
+	})
 	if err != nil {
 		tracing.HandleError(span, err)
 
@@ -198,13 +371,13 @@ func (r *RabbitMQ) PublishMessage(ctx context.Context, exchange AmqpExchange, ro
 			Str("routing_key", string(routingKey)).
 			Msg("AMQP event publish error")
 
-		return fmt.Errorf("failed to publish AMQP message")
+		return fmt.Errorf("failed to publish AMQP message: %w", err)
 	}
 
 	return nil
 }
 
-func (r *RabbitMQ) setupExchangesAndQueues() error {
+func setupExchangesAndQueues(ch *amqp.Channel) error {
 	exchanges := []AmqpExchange{
 		GatewayExchange,
 		ServicesExchange,
@@ -213,7 +386,7 @@ func (r *RabbitMQ) setupExchangesAndQueues() error {
 	}
 
 	for _, exchange := range exchanges {
-		err := r.channel.ExchangeDeclare(
+		err := ch.ExchangeDeclare(
 			string(exchange), // name
 			"topic",          // type
 			true,             // durable
@@ -227,45 +400,20 @@ func (r *RabbitMQ) setupExchangesAndQueues() error {
 		}
 	}
 
-	if err := r.declareAndBindQueue(
-		GatewayQueue,
-		[]AmqpEvent{"user.*"},
-		GatewayExchange,
-	); err != nil {
-		return err
-	}
-
-	if err := r.declareAndBindQueue(
-		DeadLetterQueue,
-		[]AmqpEvent{"#"}, // Wildcard to catch all messages
-		DeadLetterExchange,
-	); err != nil {
-		return err
-	}
-
-	if err := r.declareAndBindQueue(
-		AssignDriverQueue,
-		[]AmqpEvent{
+	bindings := []struct {
+		queue    AmqpQueue
+		events   []AmqpEvent
+		exchange AmqpExchange
+	}{
+		{GatewayQueue, []AmqpEvent{"user.*"}, GatewayExchange},
+		{DeadLetterQueue, []AmqpEvent{"#"}, DeadLetterExchange}, // Wildcard to catch all messages
+		{AssignDriverQueue, []AmqpEvent{
 			TripEventCreated,
 			TripEventDriverNotInterested,
 			TripEventDriverNotAvailable,
-		},
-		ServicesExchange,
-	); err != nil {
-		return err
-	}
-
-	if err := r.declareAndBindQueue(
-		DriverUpdateQueue,
-		[]AmqpEvent{DriverCmdDetailsUpdate},
-		ServicesExchange,
-	); err != nil {
-		return err
-	}
-
-	if err := r.declareAndBindQueue(
-		TripUpdateQueue,
-		[]AmqpEvent{
+		}, ServicesExchange},
+		{DriverUpdateQueue, []AmqpEvent{DriverCmdDetailsUpdate}, ServicesExchange},
+		{TripUpdateQueue, []AmqpEvent{
 			TripEventDriverAssigned,
 			TripEventNoDriversFound,
 			TripCmdStarted,
@@ -274,43 +422,32 @@ func (r *RabbitMQ) setupExchangesAndQueues() error {
 			TripCmdCompleted,
 			TripCmdAborted,
 			TripCmdRated,
-		},
-		ServicesExchange,
-	); err != nil {
-		return err
-	}
-
-	if err := r.declareAndBindQueue(
-		PaymentQueue,
-		[]AmqpEvent{
+		}, ServicesExchange},
+		{PaymentQueue, []AmqpEvent{
 			PaymentEventWebhookReceived,
 			PaymentEventCashReceived,
 			PaymentCmdDriverPayout,
-		},
-		ServicesExchange,
-	); err != nil {
-		return err
+		}, ServicesExchange},
+		{AnalyticsQueue, []AmqpEvent{AnalyticsEventUpdate}, AnalyticsExchange},
 	}
 
-	if err := r.declareAndBindQueue(
-		AnalyticsQueue,
-		[]AmqpEvent{AnalyticsEventUpdate},
-		AnalyticsExchange,
-	); err != nil {
-		return err
+	for _, b := range bindings {
+		if err := declareAndBindQueue(ch, b.queue, b.events, b.exchange); err != nil {
+			return err
+		}
 	}
 
 	return nil
 }
 
-func (r *RabbitMQ) declareAndBindQueue(queueName AmqpQueue, messageTypes []AmqpEvent, exchange AmqpExchange) error {
+func declareAndBindQueue(ch *amqp.Channel, queueName AmqpQueue, messageTypes []AmqpEvent, exchange AmqpExchange) error {
 	// Add configuration for dead letter queue
 	var args amqp.Table
 	if queueName != DeadLetterQueue {
 		args = amqp.Table{"x-dead-letter-exchange": string(DeadLetterExchange)}
 	}
 
-	q, err := r.channel.QueueDeclare(
+	q, err := ch.QueueDeclare(
 		string(queueName), // name
 		true,              // durable
 		false,             // delete when unused
@@ -323,7 +460,7 @@ func (r *RabbitMQ) declareAndBindQueue(queueName AmqpQueue, messageTypes []AmqpE
 	}
 
 	for _, msg := range messageTypes {
-		if err := r.channel.QueueBind(
+		if err := ch.QueueBind(
 			q.Name,           // queue name
 			string(msg),      // routing key
 			string(exchange), // exchange
@@ -337,12 +474,21 @@ func (r *RabbitMQ) declareAndBindQueue(queueName AmqpQueue, messageTypes []AmqpE
 	return nil
 }
 
+// Close closes the publishing channel before the connection, and stops any
+// further reconnects. Consumer channels close with the connection.
 func (r *RabbitMQ) Close() {
-	if r.conn != nil {
-		r.conn.Close()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.closing = true
+
+	if r.pubCh != nil {
+		r.pubCh.Close()
+		r.pubCh = nil
 	}
 
-	if r.channel != nil {
-		r.channel.Close()
+	if r.conn != nil {
+		r.conn.Close()
+		r.conn = nil
 	}
 }

@@ -2,11 +2,26 @@ package models
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 
 	"github.com/xerdin442/wayfare/shared/types"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+)
+
+// Numeric validators accept both BSON integer widths. Go `int` and untyped
+// constants encode as int32 when they fit and int64 encodes as long, so a
+// validator pinned to one width rejects writes (and, under strict validation,
+// any later update to a document already holding the other width).
+var (
+	// integerSchema is for kobo amounts and counters
+	integerSchema = bson.M{"bsonType": bson.A{"int", "long"}}
+
+	// ratingSchema is for averaged ratings, which aggregations may write as any numeric type
+	ratingSchema = bson.M{"bsonType": bson.A{"double", "int", "long"}, "minimum": 0, "maximum": 5}
 )
 
 var routeSchema = bson.M{
@@ -64,9 +79,117 @@ func collectionExists(ctx context.Context, db *mongo.Database, name string) (boo
 	return len(names) > 0, nil
 }
 
-func CreateRegionsCollection(db *mongo.Database, name string) (*mongo.Collection, error) {
-	ctx := context.Background()
+// ensureCollection creates the collection with its validator, or applies the
+// validator to an existing collection, then creates its indexes. Only the
+// service that owns a collection should call this.
+func ensureCollection(ctx context.Context, db *mongo.Database, name string, jsonSchema bson.M, indexes []mongo.IndexModel) (*mongo.Collection, error) {
+	validator := bson.M{"$jsonSchema": jsonSchema}
 
+	exists, err := collectionExists(ctx, db, name)
+	if err != nil {
+		return nil, err
+	}
+
+	if !exists {
+		opts := options.CreateCollection().SetValidator(validator)
+		if err := db.CreateCollection(ctx, name, opts); err != nil {
+			return nil, err
+		}
+	} else {
+		cmd := bson.D{
+			{Key: "collMod", Value: name},
+			{Key: "validator", Value: validator},
+		}
+		if err := db.RunCommand(ctx, cmd).Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	collection := db.Collection(name)
+
+	if len(indexes) > 0 {
+		if _, err := collection.Indexes().CreateMany(ctx, indexes); err != nil {
+			return nil, err
+		}
+	}
+
+	return collection, nil
+}
+
+// uniqueEmailIndexName names the unique email index. Earlier versions created a
+// non-unique "email_1" index on the same key, which ensureUniqueEmailIndex replaces.
+const uniqueEmailIndexName = "unique_email"
+
+// ErrDuplicateEmails is returned at startup when existing accounts share an email,
+// which prevents the unique index from being built.
+var ErrDuplicateEmails = errors.New("collection has accounts that share an email")
+
+// ensureUniqueEmailIndex makes email unique. A legacy non-unique index on the same
+// key is dropped first, because MongoDB won't hold two indexes with the same key
+// pattern. If accounts already share an email nothing is changed and
+// ErrDuplicateEmails is returned, so the duplicates can be resolved by hand.
+func ensureUniqueEmailIndex(ctx context.Context, coll *mongo.Collection) error {
+	cursor, err := coll.Indexes().List(ctx)
+	if err != nil {
+		return err
+	}
+
+	var existing []struct {
+		Name   string `bson:"name"`
+		Key    bson.D `bson:"key"`
+		Unique bool   `bson:"unique"`
+	}
+	if err := cursor.All(ctx, &existing); err != nil {
+		return err
+	}
+
+	var legacy []string
+	for _, idx := range existing {
+		if len(idx.Key) != 1 || idx.Key[0].Key != "email" {
+			continue
+		}
+		if idx.Unique {
+			return nil // already migrated
+		}
+		legacy = append(legacy, idx.Name)
+	}
+
+	duplicates, err := coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$group", Value: bson.M{"_id": "$email", "count": bson.M{"$sum": 1}}}},
+		{{Key: "$match", Value: bson.M{"count": bson.M{"$gt": 1}}}},
+		{{Key: "$limit", Value: 1}},
+	})
+	if err != nil {
+		return err
+	}
+	hasDuplicates := duplicates.Next(ctx)
+	if err := duplicates.Close(ctx); err != nil {
+		return err
+	}
+	if hasDuplicates {
+		return fmt.Errorf("%w: %s", ErrDuplicateEmails, coll.Name())
+	}
+
+	for _, name := range legacy {
+		// Another replica starting at the same time may have dropped it already
+		if err := coll.Indexes().DropOne(ctx, name); err != nil && !isIndexNotFound(err) {
+			return err
+		}
+	}
+
+	_, err = coll.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys:    bson.D{{Key: "email", Value: 1}},
+		Options: options.Index().SetName(uniqueEmailIndexName).SetUnique(true),
+	})
+	return err
+}
+
+func isIndexNotFound(err error) bool {
+	var cmdErr mongo.CommandError
+	return errors.As(err, &cmdErr) && cmdErr.Code == 27 // IndexNotFound
+}
+
+func CreateRegionsCollection(db *mongo.Database, name string) (*mongo.Collection, error) {
 	jsonSchema := bson.M{
 		"bsonType": "object",
 		"required": []string{"name", "boundary"},
@@ -95,45 +218,14 @@ func CreateRegionsCollection(db *mongo.Database, name string) (*mongo.Collection
 			},
 		},
 	}
-	validator := bson.M{"$jsonSchema": jsonSchema}
 
-	exists, err := collectionExists(ctx, db, name)
-	if err != nil {
-		return nil, err
-	}
-
-	if !exists {
-		opts := options.CreateCollection().SetValidator(validator)
-		if err := db.CreateCollection(ctx, name, opts); err != nil {
-			return nil, err
-		}
-	} else {
-		cmd := bson.D{
-			{Key: "collMod", Value: name},
-			{Key: "validator", Value: validator},
-		}
-		if err := db.RunCommand(ctx, cmd).Err(); err != nil {
-			return nil, err
-		}
-	}
-
-	collection := db.Collection(name)
-
-	// Create 2dsphere index on boundary field for geospatial queries
-	spatialIndex := mongo.IndexModel{
-		Keys: bson.D{{Key: "boundary", Value: "2dsphere"}},
-	}
-
-	if _, err := collection.Indexes().CreateOne(ctx, spatialIndex); err != nil {
-		return nil, err
-	}
-
-	return collection, nil
+	// 2dsphere index on boundary field for geospatial queries
+	return ensureCollection(context.Background(), db, name, jsonSchema, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "boundary", Value: "2dsphere"}}},
+	})
 }
 
-func CreatePricingColelction(db *mongo.Database, name string) (*mongo.Collection, error) {
-	ctx := context.Background()
-
+func CreatePricingCollection(db *mongo.Database, name string) (*mongo.Collection, error) {
 	jsonSchema := bson.M{
 		"bsonType": "object",
 		"required": []string{
@@ -143,52 +235,20 @@ func CreatePricingColelction(db *mongo.Database, name string) (*mongo.Collection
 		"properties": bson.M{
 			"region_id":       bson.M{"bsonType": "objectId"},
 			"car_package":     carPackageSchema,
-			"base_fee":        bson.M{"bsonType": "long"},
-			"per_km":          bson.M{"bsonType": "long"},
-			"per_minute":      bson.M{"bsonType": "long"},
-			"after_hours_fee": bson.M{"bsonType": "long"},
-			"min_fare":        bson.M{"bsonType": "long"},
+			"base_fee":        integerSchema,
+			"per_km":          integerSchema,
+			"per_minute":      integerSchema,
+			"after_hours_fee": integerSchema,
+			"min_fare":        integerSchema,
 		},
 	}
-	validator := bson.M{"$jsonSchema": jsonSchema}
 
-	exists, err := collectionExists(ctx, db, name)
-	if err != nil {
-		return nil, err
-	}
-
-	if !exists {
-		opts := options.CreateCollection().SetValidator(validator)
-		if err := db.CreateCollection(ctx, name, opts); err != nil {
-			return nil, err
-		}
-	} else {
-		cmd := bson.D{
-			{Key: "collMod", Value: name},
-			{Key: "validator", Value: validator},
-		}
-		if err := db.RunCommand(ctx, cmd).Err(); err != nil {
-			return nil, err
-		}
-	}
-
-	collection := db.Collection(name)
-
-	// Create region index for faster qeuries
-	regionIndex := mongo.IndexModel{
-		Keys: bson.D{{Key: "region_id", Value: 1}},
-	}
-
-	if _, err := collection.Indexes().CreateOne(ctx, regionIndex); err != nil {
-		return nil, err
-	}
-
-	return collection, nil
+	return ensureCollection(context.Background(), db, name, jsonSchema, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "region_id", Value: 1}}},
+	})
 }
 
-func CreateRideFaresColelction(db *mongo.Database, name string) (*mongo.Collection, error) {
-	ctx := context.Background()
-
+func CreateRideFaresCollection(db *mongo.Database, name string) (*mongo.Collection, error) {
 	jsonSchema := bson.M{
 		"bsonType": "object",
 		"required": []string{"user_id", "region_id", "car_package", "amount", "expires_at", "route"},
@@ -196,50 +256,22 @@ func CreateRideFaresColelction(db *mongo.Database, name string) (*mongo.Collecti
 			"user_id":     bson.M{"bsonType": "objectId"},
 			"region_id":   bson.M{"bsonType": "objectId"},
 			"car_package": carPackageSchema,
-			"amount":      bson.M{"bsonType": "long"},
+			"amount":      integerSchema,
 			"expires_at":  bson.M{"bsonType": "date"},
 			"route":       routeSchema,
 		},
 	}
-	validator := bson.M{"$jsonSchema": jsonSchema}
 
-	exists, err := collectionExists(ctx, db, name)
-	if err != nil {
-		return nil, err
-	}
-
-	if !exists {
-		opts := options.CreateCollection().SetValidator(validator)
-		if err := db.CreateCollection(ctx, name, opts); err != nil {
-			return nil, err
-		}
-	} else {
-		cmd := bson.D{
-			{Key: "collMod", Value: name},
-			{Key: "validator", Value: validator},
-		}
-		if err := db.RunCommand(ctx, cmd).Err(); err != nil {
-			return nil, err
-		}
-	}
-
-	collection := db.Collection(name)
-
-	// Create expiration index
-	fareExpirationIndex := mongo.IndexModel{
-		Keys:    bson.D{{Key: "expires_at", Value: 1}},
-		Options: options.Index().SetExpireAfterSeconds(0),
-	}
-	if _, err := collection.Indexes().CreateOne(ctx, fareExpirationIndex); err != nil {
-		return nil, err
-	}
-
-	return collection, nil
+	// Expired fares are removed by a TTL index
+	return ensureCollection(context.Background(), db, name, jsonSchema, []mongo.IndexModel{
+		{
+			Keys:    bson.D{{Key: "expires_at", Value: 1}},
+			Options: options.Index().SetExpireAfterSeconds(0),
+		},
+	})
 }
 
-func CreateTripsColelction(db *mongo.Database, name string) (*mongo.Collection, error) {
-	ctx := context.Background()
-
+func CreateTripsCollection(db *mongo.Database, name string) (*mongo.Collection, error) {
 	jsonSchema := bson.M{
 		"bsonType": "object",
 		"required": []string{"user_id", "region", "route", "status", "ride_fare", "car_package"},
@@ -252,89 +284,52 @@ func CreateTripsColelction(db *mongo.Database, name string) (*mongo.Collection, 
 				"enum":        []string{"searching", "aborted", "matched", "active", "awaiting_payment", "completed", "cancelled"},
 				"description": "must be a valid trip status value",
 			},
-			"ride_fare":     bson.M{"bsonType": "long"},
+			"ride_fare":     integerSchema,
 			"car_package":   carPackageSchema,
 			"started_at":    bson.M{"bsonType": "date"},
 			"ended_at":      bson.M{"bsonType": "date"},
-			"rating":        bson.M{"bsonType": "int", "minimum": 1, "maximum": 5},
+			"rating":        bson.M{"bsonType": bson.A{"int", "long"}, "minimum": 1, "maximum": 5},
 			"rider_comment": bson.M{"bsonType": "string"},
-			"driver_tip":    bson.M{"bsonType": "long"},
+			"driver_tip":    integerSchema,
 		},
 	}
-	validator := bson.M{"$jsonSchema": jsonSchema}
 
-	exists, err := collectionExists(ctx, db, name)
-	if err != nil {
-		return nil, err
-	}
+	indexes := []mongo.IndexModel{
+		// 2dsphere indexes for spatial queries on trip routes
+		{Keys: bson.D{{Key: "route.pickup", Value: "2dsphere"}}},
+		{Keys: bson.D{{Key: "route.destination", Value: "2dsphere"}}},
 
-	if !exists {
-		opts := options.CreateCollection().SetValidator(validator)
-		if err := db.CreateCollection(ctx, name, opts); err != nil {
-			return nil, err
-		}
-	} else {
-		cmd := bson.D{
-			{Key: "collMod", Value: name},
-			{Key: "validator", Value: validator},
-		}
-		if err := db.RunCommand(ctx, cmd).Err(); err != nil {
-			return nil, err
-		}
-	}
+		// Search indexes
+		{Keys: bson.D{{Key: "user_id", Value: 1}}},
+		{Keys: bson.D{{Key: "driver_id", Value: 1}}},
 
-	collection := db.Collection(name)
+		// A rider can only have one trip in a live state at a time.
+		// Completed, aborted and cancelled trips fall out of the partial index.
+		{
+			Keys: bson.D{{Key: "user_id", Value: 1}},
+			Options: options.Index().
+				SetName("unique_active_trip_per_user").
+				SetUnique(true).
+				SetPartialFilterExpression(bson.M{
+					"status": bson.M{"$in": []types.TripStatus{
+						types.TripStatusSearching,
+						types.TripStatusMatched,
+						types.TripStatusActive,
+						types.TripStatusAwaitingPayment,
+					}},
+				}),
+		},
 
-	// Create 2dsphere indexes for spatial queries on trip routes
-	pickupIndex := mongo.IndexModel{
-		Keys: bson.D{{Key: "route.pickup", Value: "2dsphere"}},
-	}
-	destinationIndex := mongo.IndexModel{
-		Keys: bson.D{{Key: "route.destination", Value: "2dsphere"}},
-	}
-
-	// Create search indexes
-	userIndex := mongo.IndexModel{
-		Keys: bson.D{{Key: "user_id", Value: 1}},
-	}
-	driverIndex := mongo.IndexModel{
-		Keys: bson.D{{Key: "driver_id", Value: 1}},
-	}
-
-	// A rider can only have one trip in a live state at a time.
-	// Completed, aborted and cancelled trips fall out of the partial index.
-	activeTripIndex := mongo.IndexModel{
-		Keys: bson.D{{Key: "user_id", Value: 1}},
-		Options: options.Index().
-			SetName("unique_active_trip_per_user").
-			SetUnique(true).
-			SetPartialFilterExpression(bson.M{
-				"status": bson.M{"$in": []types.TripStatus{
-					types.TripStatusSearching,
-					types.TripStatusMatched,
-					types.TripStatusActive,
-					types.TripStatusAwaitingPayment,
-				}},
-			}),
-	}
-
-	// Supports the nightly rating aggregation and the stale-searching sweep.
-	statusIndex := mongo.IndexModel{
-		Keys: bson.D{
+		// Supports the nightly rating aggregation and the stale-searching sweep.
+		{Keys: bson.D{
 			{Key: "status", Value: 1},
 			{Key: "created_at", Value: 1},
 			{Key: "driver_id", Value: 1},
 			{Key: "rating", Value: 1},
-		},
+		}},
 	}
 
-	if _, err := collection.Indexes().CreateMany(ctx, []mongo.IndexModel{
-		pickupIndex, destinationIndex, userIndex, driverIndex, activeTripIndex, statusIndex,
-	}); err != nil {
-		return nil, err
-	}
-
-	return collection, nil
+	return ensureCollection(context.Background(), db, name, jsonSchema, indexes)
 }
 
 func CreateRidersCollection(db *mongo.Database, name string) (*mongo.Collection, error) {
@@ -351,35 +346,13 @@ func CreateRidersCollection(db *mongo.Database, name string) (*mongo.Collection,
 			"profile_picture": bson.M{"bsonType": "string"},
 		},
 	}
-	validator := bson.M{"$jsonSchema": jsonSchema}
 
-	exists, err := collectionExists(ctx, db, name)
+	collection, err := ensureCollection(ctx, db, name, jsonSchema, nil)
 	if err != nil {
 		return nil, err
 	}
 
-	if !exists {
-		opts := options.CreateCollection().SetValidator(validator)
-		if err := db.CreateCollection(ctx, name, opts); err != nil {
-			return nil, err
-		}
-	} else {
-		cmd := bson.D{
-			{Key: "collMod", Value: name},
-			{Key: "validator", Value: validator},
-		}
-		if err := db.RunCommand(ctx, cmd).Err(); err != nil {
-			return nil, err
-		}
-	}
-
-	collection := db.Collection(name)
-
-	emailIndex := mongo.IndexModel{
-		Keys: bson.D{{Key: "email", Value: 1}},
-	}
-
-	if _, err := collection.Indexes().CreateOne(ctx, emailIndex); err != nil {
+	if err := ensureUniqueEmailIndex(ctx, collection); err != nil {
 		return nil, err
 	}
 
@@ -411,13 +384,13 @@ func CreateDriversCollection(db *mongo.Database, name string) (*mongo.Collection
 			"car_plate":               bson.M{"bsonType": "string"},
 			"car_model":               bson.M{"bsonType": "string"},
 			"car_color":               bson.M{"bsonType": "string"},
-			"current_rating":          bson.M{"bsonType": "double", "minimum": 0, "maximum": 5},
-			"total_completed_trips":   bson.M{"bsonType": "int"},
-			"lifetime_rating_avg":     bson.M{"bsonType": "double", "minimum": 0, "maximum": 5},
-			"available_balance":       bson.M{"bsonType": "long"},
-			"pending_payout":          bson.M{"bsonType": "long"},
-			"pending_returns":         bson.M{"bsonType": "long"},
-			"outstanding_returns":     bson.M{"bsonType": "long"},
+			"current_rating":          ratingSchema,
+			"total_completed_trips":   integerSchema,
+			"lifetime_rating_avg":     ratingSchema,
+			"available_balance":       integerSchema,
+			"pending_payout":          integerSchema,
+			"pending_returns":         integerSchema,
+			"outstanding_returns":     integerSchema,
 			"transfer_recipient_code": bson.M{"bsonType": "string"},
 			"tier": bson.M{
 				"enum":        []string{"gold", "silver", "bronze"},
@@ -429,43 +402,15 @@ func CreateDriversCollection(db *mongo.Database, name string) (*mongo.Collection
 			},
 		},
 	}
-	validator := bson.M{"$jsonSchema": jsonSchema}
 
-	exists, err := collectionExists(ctx, db, name)
+	collection, err := ensureCollection(ctx, db, name, jsonSchema, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "transfer_recipient_code", Value: 1}}},
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	if !exists {
-		opts := options.CreateCollection().SetValidator(validator)
-		if err := db.CreateCollection(ctx, name, opts); err != nil {
-			return nil, err
-		}
-	} else {
-		cmd := bson.D{
-			{Key: "collMod", Value: name},
-			{Key: "validator", Value: validator},
-		}
-		if err := db.RunCommand(ctx, cmd).Err(); err != nil {
-			return nil, err
-		}
-	}
-
-	collection := db.Collection(name)
-
-	// Create search indexes
-	emailIndex := mongo.IndexModel{
-		Keys: bson.D{{Key: "email", Value: 1}},
-	}
-	recipientCodeIndex := mongo.IndexModel{
-		Keys: bson.D{
-			{Key: "transfer_recipient_code", Value: 1},
-		},
-	}
-
-	if _, err := collection.Indexes().CreateMany(ctx, []mongo.IndexModel{
-		emailIndex, recipientCodeIndex,
-	}); err != nil {
+	if err := ensureUniqueEmailIndex(ctx, collection); err != nil {
 		return nil, err
 	}
 
@@ -473,8 +418,6 @@ func CreateDriversCollection(db *mongo.Database, name string) (*mongo.Collection
 }
 
 func CreateTransactionsCollection(db *mongo.Database, name string) (*mongo.Collection, error) {
-	ctx := context.Background()
-
 	jsonSchema := bson.M{
 		"bsonType": "object",
 		"required": []string{"amount", "status", "type"},
@@ -490,62 +433,42 @@ func CreateTransactionsCollection(db *mongo.Database, name string) (*mongo.Colle
 				"enum":        []string{"paystack", "flutterwave"},
 				"description": "must be one of the supported payment providers",
 			},
-			"amount":          bson.M{"bsonType": "long"},
-			"expected_amount": bson.M{"bsonType": "long"},
+			"amount":          integerSchema,
+			"expected_amount": integerSchema,
 			"checkout_url":    bson.M{"bsonType": "string"},
 			"status": bson.M{
 				"enum":        []string{"pending", "success", "failed", "reversed", "aborted"},
 				"description": "must be a valid payment status value",
 			},
-			"transfer_fee": bson.M{"bsonType": "long"},
+			"transfer_fee": integerSchema,
 		},
 	}
-	validator := bson.M{"$jsonSchema": jsonSchema}
 
-	exists, err := collectionExists(ctx, db, name)
-	if err != nil {
-		return nil, err
-	}
+	indexes := []mongo.IndexModel{
+		// Search indexes
+		{Keys: bson.D{{Key: "trip_id", Value: 1}}},
+		{Keys: bson.D{{Key: "driver_id", Value: 1}}},
+		{Keys: bson.D{{Key: "driver_recipient_code", Value: 1}}},
 
-	if !exists {
-		opts := options.CreateCollection().SetValidator(validator)
-		if err := db.CreateCollection(ctx, name, opts); err != nil {
-			return nil, err
-		}
-	} else {
-		cmd := bson.D{
-			{Key: "collMod", Value: name},
-			{Key: "validator", Value: validator},
-		}
-		if err := db.RunCommand(ctx, cmd).Err(); err != nil {
-			return nil, err
-		}
-	}
-
-	collection := db.Collection(name)
-
-	// Create search indexes
-	tripIndex := mongo.IndexModel{
-		Keys: bson.D{
+		// Support the newest-pending-transaction lookup used to reuse checkout
+		// sessions, and the paid-trip check, for both trips and driver returns.
+		{Keys: bson.D{
 			{Key: "trip_id", Value: 1},
-		},
-	}
-	driverIndex := mongo.IndexModel{
-		Keys: bson.D{
+			{Key: "status", Value: 1},
+			{Key: "created_at", Value: -1},
+		}},
+		{Keys: bson.D{
 			{Key: "driver_id", Value: 1},
-		},
-	}
-	recipientCodeIndex := mongo.IndexModel{
-		Keys: bson.D{
-			{Key: "driver_recipient_code", Value: 1},
-		},
+			{Key: "status", Value: 1},
+			{Key: "created_at", Value: -1},
+		}},
 	}
 
-	if _, err := collection.Indexes().CreateMany(ctx, []mongo.IndexModel{
-		tripIndex, driverIndex, recipientCodeIndex,
-	}); err != nil {
-		return nil, err
-	}
+	return ensureCollection(context.Background(), db, name, jsonSchema, indexes)
+}
 
-	return collection, nil
+// IsDuplicateEmail reports whether err is a write rejected by the unique email
+// index, as opposed to a duplicate on another unique key.
+func IsDuplicateEmail(err error) bool {
+	return mongo.IsDuplicateKeyError(err) && strings.Contains(err.Error(), uniqueEmailIndexName)
 }

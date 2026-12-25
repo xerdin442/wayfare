@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 
 	"github.com/xerdin442/wayfare/shared/models"
 	pb "github.com/xerdin442/wayfare/shared/pkg"
@@ -10,6 +11,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+const errInvalidCredentials = "invalid email or password"
 
 type riderRepository interface {
 	GetRiderByID(ctx context.Context, riderId string) (*models.RiderModel, error)
@@ -54,12 +57,15 @@ func (s *RiderService) Login(ctx context.Context, req *pb.LoginRequest) (*pb.Aut
 		return nil, status.Error(codes.Internal, "internal server error")
 	}
 
+	// An unknown email and a wrong password get the same error, and take the same
+	// bcrypt time, so a login attempt doesn't reveal which emails are registered
 	if existingRider == nil {
-		return nil, status.Error(codes.NotFound, "invalid email address")
+		util.CompareDummyPassword(req.Password)
+		return nil, status.Error(codes.Unauthenticated, errInvalidCredentials)
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(existingRider.Password), []byte(req.Password)); err != nil {
-		return nil, status.Error(codes.Unauthenticated, "incorrect password")
+		return nil, status.Error(codes.Unauthenticated, errInvalidCredentials)
 	}
 
 	return &pb.AuthResponse{
@@ -79,6 +85,9 @@ func (s *RiderService) Signup(ctx context.Context, req *pb.SignupRiderRequest) (
 
 	rider, err := s.repo.CreateRiderAccount(ctx, req)
 	if err != nil {
+		if errors.Is(err, util.ErrEmailTaken) {
+			return nil, status.Error(codes.AlreadyExists, "rider already exists with this email")
+		}
 		return nil, status.Error(codes.Internal, "internal server error")
 	}
 
