@@ -18,6 +18,7 @@ import (
 	"github.com/xerdin442/wayfare/services/trip/internal/service"
 	"github.com/xerdin442/wayfare/shared/messaging"
 	"github.com/xerdin442/wayfare/shared/metrics"
+	"github.com/xerdin442/wayfare/shared/scheduler"
 	"github.com/xerdin442/wayfare/shared/storage"
 	"github.com/xerdin442/wayfare/shared/tracing"
 	"github.com/xerdin442/wayfare/shared/util"
@@ -94,7 +95,7 @@ func main() {
 	)
 
 	// Initialize job scheduler
-	sh, err := gocron.NewScheduler()
+	sh, err := scheduler.New()
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to initialize job scheduler")
 	}
@@ -104,7 +105,7 @@ func main() {
 		sh.ShutdownWithContext(shutdownCtx)
 	}()
 
-	// Register cron jobs
+	// Register cron jobs. Times are in Lagos time, and each run executes on one replica
 	_, err = sh.NewJob(
 		gocron.DailyJob(
 			1,
@@ -115,6 +116,7 @@ func main() {
 		gocron.NewTask(func() error {
 			return tasksHandler.HandleDriverUpdate(ctx)
 		}),
+		scheduler.SingleRun(cache, "trip:driver_ratings", time.Hour)...,
 	)
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to register driver update job")
@@ -126,6 +128,7 @@ func main() {
 		gocron.NewTask(func() error {
 			return tasksHandler.AbortStaleTrips(ctx)
 		}),
+		scheduler.SingleRun(cache, "trip:abort_stale", 50*time.Second)...,
 	)
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to register stale trip job")
