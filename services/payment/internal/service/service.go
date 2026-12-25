@@ -15,6 +15,7 @@ import (
 	"github.com/shopspring/decimal"
 	repo "github.com/xerdin442/wayfare/services/payment/internal/infra/repository"
 	"github.com/xerdin442/wayfare/services/payment/internal/secrets"
+	"github.com/xerdin442/wayfare/services/payment/internal/telemetry"
 	"github.com/xerdin442/wayfare/shared/analytics"
 	"github.com/xerdin442/wayfare/shared/contracts"
 	"github.com/xerdin442/wayfare/shared/messaging"
@@ -279,6 +280,8 @@ func (s *PaymentService) abortCheckout(ctx context.Context, txnID string, data *
 
 	if err := s.repo.UpdateTransaction(ctx, txnID, types.PaymentStatusAborted, types.ProviderFlutterwave); err != nil {
 		log.Error().Err(err).Str("txn_id", txnID).Msg("Failed to abort transaction")
+	} else {
+		telemetry.RecordSettled(ctx, data.Type, types.ProviderFlutterwave, types.PaymentStatusAborted, 1)
 	}
 
 	tripEvent := &models.TripEventModel{
