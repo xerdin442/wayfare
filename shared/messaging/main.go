@@ -108,6 +108,22 @@ func (r *RabbitMQ) connection() (*amqp.Connection, error) {
 	return conn, nil
 }
 
+// Ping reports whether the connection is open. Consumers and publishers redial a
+// dropped connection, so it only reads the state.
+func (r *RabbitMQ) Ping(context.Context) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.closing {
+		return util.ErrBusClosed
+	}
+	if r.conn == nil || r.conn.IsClosed() {
+		return errors.New("RabbitMQ connection is closed")
+	}
+
+	return nil
+}
+
 // publishChannel returns the publishing channel in confirm-mode,
 // reopening it after a channel or connection failure.
 func (r *RabbitMQ) publishChannel() (*amqp.Channel, error) {
@@ -232,6 +248,9 @@ func (r *RabbitMQ) processDelivery(parent context.Context, queueName AmqpQueue, 
 	)
 	defer span.End()
 
+	start, outcome := time.Now(), outcomeSuccess
+	defer func() { recordConsumed(ctx, queueName, msg.Exchange, msg.RoutingKey, outcome, start) }()
+
 	attempts := 0
 	retryErr := retry.WithBackoff(ctx, retry.DefaultConfig(), func() error {
 		attempts++
@@ -258,6 +277,7 @@ func (r *RabbitMQ) processDelivery(parent context.Context, queueName AmqpQueue, 
 	// then Ack the original. Rejecting would dead-letter it without these headers.
 	dlxErr := r.deadLetter(ctx, queueName, msg, retryErr, attempts)
 	if dlxErr == nil {
+		outcome = outcomeDeadLettered
 		if ackErr := msg.Ack(false); ackErr != nil {
 			tracing.HandleError(span, ackErr)
 			log.Warn().Err(ackErr).Str("routing_key", msg.RoutingKey).Msg("Failed to Ack dead-lettered message")
@@ -267,6 +287,8 @@ func (r *RabbitMQ) processDelivery(parent context.Context, queueName AmqpQueue, 
 
 	tracing.HandleError(span, dlxErr)
 	log.Warn().Err(dlxErr).Str("routing_key", msg.RoutingKey).Msg("Failed to publish to DLX; rejecting instead")
+
+	outcome = outcomeRejected
 
 	// Fall back to the queue's broker-side dead-lettering, without failure details
 	if err := msg.Reject(false); err != nil {
@@ -363,6 +385,7 @@ func (r *RabbitMQ) PublishMessage(ctx context.Context, exchange AmqpExchange, ro
 		DeliveryMode: amqp.Persistent,
 		Headers:      amqp.Table(carrier),
 	})
+	recordPublished(ctx, exchange, routingKey, err)
 	if err != nil {
 		tracing.HandleError(span, err)
 
