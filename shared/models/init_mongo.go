@@ -390,6 +390,7 @@ func CreateDriversCollection(db *mongo.Database, name string) (*mongo.Collection
 			"available_balance":       integerSchema,
 			"pending_payout":          integerSchema,
 			"payout_seq":              integerSchema,
+			"reversed_payouts":        bson.M{"bsonType": "array", "items": bson.M{"bsonType": "string"}},
 			"pending_returns":         integerSchema,
 			"outstanding_returns":     integerSchema,
 			"transfer_recipient_code": bson.M{"bsonType": "string"},
@@ -443,6 +444,7 @@ func CreateTransactionsCollection(db *mongo.Database, name string) (*mongo.Colle
 			},
 			"transfer_fee": integerSchema,
 			"payout_seq":   integerSchema,
+			"reversed_at":  bson.M{"bsonType": "date"},
 		},
 	}
 

@@ -412,7 +412,7 @@ func setupExchangesAndQueues(ch *amqp.Channel) error {
 			TripEventDriverNotInterested,
 			TripEventDriverNotAvailable,
 		}, ServicesExchange},
-		{DriverUpdateQueue, []AmqpEvent{DriverCmdDetailsUpdate}, ServicesExchange},
+		{DriverUpdateQueue, []AmqpEvent{DriverCmdDetailsUpdate, DriverCmdPayoutReversed}, ServicesExchange},
 		{TripUpdateQueue, []AmqpEvent{
 			TripEventDriverAssigned,
 			TripEventNoDriversFound,
