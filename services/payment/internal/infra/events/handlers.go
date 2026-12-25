@@ -29,7 +29,7 @@ type paymentRepository interface {
 	HasSuccessfulTransaction(ctx context.Context, tripId string) (bool, error)
 	CreateTransaction(ctx context.Context, data *repo.CreateTransactionData) (string, error)
 	UpdateTransaction(ctx context.Context, txnId string, status types.PaymentStatus, provider types.PaymentProvider) error
-	CreateBatchTransactions(ctx context.Context, data []repo.CreateTransactionData) ([]string, error)
+	CreatePayoutTransactions(ctx context.Context, data []repo.CreateTransactionData) ([]string, error)
 	UpdateBatchTransactions(ctx context.Context, txnIDs []string, status types.PaymentStatus, provider types.PaymentProvider) error
 	GetRecentPayoutTransactions(ctx context.Context, recipientCode string) ([]*models.TransactionModel, error)
 	GetPendingPayoutTransactions(ctx context.Context, recipientCodes []string) ([]*models.TransactionModel, error)
@@ -314,13 +314,21 @@ func (h *PaymentEventsHandler) handleFlutterwaveWebhook(ctx context.Context, web
 	return h.settleCharge(ctx, transaction, types.ProviderFlutterwave, updatedStatus, webhook.Data.Meta, txnFee)
 }
 
-// settlePayout records the result of a driver transfer. A successful transfer
-// resets the driver's pending payout; a failed one is retried by the next payout run.
+// settlePayout records the result of a driver transfer. A successful transfer is taken
+// off the driver's pending payout; a failed one is retried by the next payout run.
 func (h *PaymentEventsHandler) settlePayout(ctx context.Context, transaction *models.TransactionModel, status types.PaymentStatus, fee int64) error {
 	recipientCode := transaction.DriverRecipientCode
 
 	if status == types.PaymentStatusSuccess {
-		if err := h.publishDriverUpdate(ctx, messaging.DriverUpdateQueuePayload{RecipientCode: recipientCode}); err != nil {
+		confirmation := messaging.DriverUpdateQueuePayload{
+			RecipientCode: recipientCode,
+			PayoutAmount:  transaction.Amount + transaction.TransferFee,
+			PayoutSeq:     transaction.PayoutSeq,
+		}
+		if !transaction.DriverID.IsZero() {
+			confirmation.DriverID = transaction.DriverID.Hex()
+		}
+		if err := h.publishDriverUpdate(ctx, confirmation); err != nil {
 			return err
 		}
 	}
@@ -475,8 +483,8 @@ func (h *PaymentEventsHandler) HandleDriverPayout(ctx context.Context, p messagi
 		return nil
 	}
 
-	// A driver with a pending payout transaction is already in flight. Skipping it
-	// keeps the 04:00 and 12:00 crons from paying the same balance twice.
+	// Skip drivers with a transfer in flight. This also covers payouts created before
+	// they were numbered, which CreatePayoutTransactions can't detect.
 	recipients := make([]string, 0, len(payoutPayload.Drivers))
 	for _, d := range payoutPayload.Drivers {
 		recipients = append(recipients, d.RecipientCode)
@@ -509,10 +517,12 @@ func (h *PaymentEventsHandler) HandleDriverPayout(ctx context.Context, p messagi
 		}
 
 		txnData = append(txnData, repo.CreateTransactionData{
+			DriverID:            d.DriverID,
 			DriverRecipientCode: d.RecipientCode,
 			Amount:              d.Amount - txnFee,
 			Type:                types.TransactionPayout,
 			TransferFee:         txnFee,
+			PayoutSeq:           d.PayoutSeq,
 		})
 	}
 
@@ -520,20 +530,31 @@ func (h *PaymentEventsHandler) HandleDriverPayout(ctx context.Context, p messagi
 		return nil
 	}
 
-	txnIDs, err := h.repo.CreateBatchTransactions(ctx, txnData)
+	txnIDs, err := h.repo.CreatePayoutTransactions(ctx, txnData)
 	if err != nil {
 		return err
 	}
 
 	// Configure bulk transfer payload
 	var transfers []*contracts.TransferDetails
+	var sentIDs []string
 	for i, d := range txnData {
+		if txnIDs[i] == "" {
+			log.Info().Str("driver_id", d.DriverID).Int64("payout_seq", d.PayoutSeq).Msg("Skipping payout that is already claimed")
+			continue
+		}
+
+		sentIDs = append(sentIDs, txnIDs[i])
 		transfers = append(transfers, &contracts.TransferDetails{
 			Amount:    d.Amount,
 			Recipient: d.DriverRecipientCode,
 			Reference: txnIDs[i],
 			Reason:    "WAYFARE INC. - Driver Payout",
 		})
+	}
+
+	if len(transfers) == 0 {
+		return nil
 	}
 
 	transferPayload, err := json.Marshal(contracts.BulkTransferPayload{
@@ -596,7 +617,7 @@ func (h *PaymentEventsHandler) HandleDriverPayout(ctx context.Context, p messagi
 			Str("message", gatewayErr.Message).
 			Msg("Paystack rejected the bulk transfer request")
 
-		if err := h.repo.UpdateBatchTransactions(ctx, txnIDs, types.PaymentStatusFailed, types.ProviderPaystack); err != nil {
+		if err := h.repo.UpdateBatchTransactions(ctx, sentIDs, types.PaymentStatusFailed, types.ProviderPaystack); err != nil {
 			return err
 		}
 

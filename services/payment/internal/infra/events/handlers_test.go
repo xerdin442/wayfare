@@ -57,7 +57,7 @@ func (s *payoutRepoStub) UpdateTransaction(ctx context.Context, txnId string, st
 	return nil
 }
 
-func (s *payoutRepoStub) CreateBatchTransactions(ctx context.Context, data []repo.CreateTransactionData) ([]string, error) {
+func (s *payoutRepoStub) CreatePayoutTransactions(ctx context.Context, data []repo.CreateTransactionData) ([]string, error) {
 	s.created = append(s.created, data...)
 	return s.createdIDs, s.createErr
 }
@@ -167,6 +167,56 @@ func TestHandleDriverPayout_SkipsInFlightTransfer(t *testing.T) {
 	payload := <-captured
 	if len(payload.Transfers) != 1 || payload.Transfers[0].Reference != "txn-2" {
 		t.Fatalf("unexpected transfers: %+v", payload.Transfers)
+	}
+}
+
+func TestHandleDriverPayout_ClaimedPayoutIsNotSent(t *testing.T) {
+	// The repository returns an empty ID for a payout another message has claimed
+	repoStub := &payoutRepoStub{createdIDs: []string{"", "txn-2"}}
+	captured := make(chan contracts.BulkTransferPayload, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload contracts.BulkTransferPayload
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode bulk transfer: %v", err)
+		}
+		captured <- payload
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"status":false}`)
+	}))
+	defer srv.Close()
+
+	h := newPayoutHandler(t, repoStub, &cacheStub{}, srv.URL)
+	if err := h.HandleDriverPayout(context.Background(), payoutDelivery(t,
+		messaging.DriverPayout{DriverID: "d1", RecipientCode: "rcp_1", Amount: 500000, PayoutSeq: 3},
+		messaging.DriverPayout{DriverID: "d2", RecipientCode: "rcp_2", Amount: 500000, PayoutSeq: 4},
+	)); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	payload := <-captured
+	if len(payload.Transfers) != 1 || payload.Transfers[0].Reference != "txn-2" || payload.Transfers[0].Recipient != "rcp_2" {
+		t.Fatalf("expected only the unclaimed payout to be sent, got %+v", payload.Transfers)
+	}
+	if repoStub.created[0].DriverID != "d1" || repoStub.created[0].PayoutSeq != 3 {
+		t.Fatalf("expected the claim to identify the payout, got %+v", repoStub.created[0])
+	}
+	if len(repoStub.updates) != 1 || len(repoStub.updates[0].ids) != 1 || repoStub.updates[0].ids[0] != "txn-2" {
+		t.Fatalf("expected only the sent payout to be failed, got %+v", repoStub.updates)
+	}
+}
+
+func TestHandleDriverPayout_AllClaimedSendsNothing(t *testing.T) {
+	repoStub := &payoutRepoStub{createdIDs: []string{""}}
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("expected no request to the provider")
+	}))
+	defer srv.Close()
+
+	h := newPayoutHandler(t, repoStub, &cacheStub{}, srv.URL)
+	if err := h.HandleDriverPayout(context.Background(), payoutDelivery(t,
+		messaging.DriverPayout{DriverID: "d1", RecipientCode: "rcp_1", Amount: 500000},
+	)); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
@@ -388,11 +438,14 @@ func TestHandleWebhook_PaystackAmountMismatchIsRejected(t *testing.T) {
 	}
 }
 
-func TestHandleWebhook_PaystackTransferSuccessResetsPayout(t *testing.T) {
-	txnID := bson.NewObjectID()
+func TestHandleWebhook_PaystackTransferSuccessConfirmsPaidAmount(t *testing.T) {
+	txnID, driverID, seq := bson.NewObjectID(), bson.NewObjectID(), int64(0)
 	repoStub := &payoutRepoStub{txn: &models.TransactionModel{
 		ID:                  txnID,
+		DriverID:            driverID,
 		DriverRecipientCode: "rcp_1",
+		TransferFee:         10000,
+		PayoutSeq:           &seq,
 		Amount:              490000,
 		Type:                types.TransactionPayout,
 		Status:              types.PaymentStatusPending,
@@ -408,9 +461,15 @@ func TestHandleWebhook_PaystackTransferSuccessResetsPayout(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	reset := published[messaging.DriverUpdateQueuePayload](t, bus, messaging.DriverCmdDetailsUpdate)
-	if reset.RecipientCode != "rcp_1" {
-		t.Fatalf("expected a payout reset for rcp_1, got %+v", reset)
+	update := published[messaging.DriverUpdateQueuePayload](t, bus, messaging.DriverCmdDetailsUpdate)
+	if update.DriverID != driverID.Hex() || update.RecipientCode != "rcp_1" {
+		t.Fatalf("expected a confirmation for the paid driver, got %+v", update)
+	}
+	if update.PayoutAmount != 500000 {
+		t.Fatalf("expected the transfer fee to be included in the paid amount, got %d", update.PayoutAmount)
+	}
+	if update.PayoutSeq == nil || *update.PayoutSeq != 0 {
+		t.Fatalf("expected payout_seq 0 to survive the queue, got %v", update.PayoutSeq)
 	}
 	if len(repoStub.updatedTxn) != 1 || repoStub.updatedTxn[0] != string(types.PaymentStatusSuccess) {
 		t.Fatalf("expected the payout to be settled, got %v", repoStub.updatedTxn)

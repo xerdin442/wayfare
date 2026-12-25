@@ -30,6 +30,7 @@ type CreateTransactionData struct {
 	ExpectedAmount      int64
 	Type                types.TransactionType
 	TransferFee         int64
+	PayoutSeq           int64               // payouts only
 	Status              types.PaymentStatus // defaults to pending
 }
 
@@ -81,6 +82,8 @@ func (r *PaymentRepository) GetTransactionByFilterID(ctx context.Context, id str
 			{"driver_id": idHex},
 		},
 		"status": types.PaymentStatusPending,
+		// Payouts also carry a driver ID, but they are never checked out
+		"type": bson.M{"$ne": types.TransactionPayout},
 	}
 
 	var transaction models.TransactionModel
@@ -162,33 +165,81 @@ func (r *PaymentRepository) CreateTransaction(ctx context.Context, data *CreateT
 	return txn.ID.Hex(), nil
 }
 
-func (r *PaymentRepository) CreateBatchTransactions(ctx context.Context, data []CreateTransactionData) ([]string, error) {
-	var txns []*models.TransactionModel
+// CreatePayoutTransactions claims each payout by inserting a pending transaction for
+// it. The returned IDs line up with data; an ID is empty when that payout is already
+// in flight or paid, and must not be sent to the provider.
+func (r *PaymentRepository) CreatePayoutTransactions(ctx context.Context, data []CreateTransactionData) ([]string, error) {
+	txns := make([]*models.TransactionModel, 0, len(data))
+	objectIDs := make([]bson.ObjectID, 0, len(data))
+	ids := make([]string, 0, len(data))
 	for _, d := range data {
-		txns = append(txns, &models.TransactionModel{
+		driverID, err := bson.ObjectIDFromHex(d.DriverID)
+		if err != nil {
+			log.Error().Err(err).Str("id", d.DriverID).Msg("Invalid driver ID")
+			return nil, err
+		}
+
+		txn := &models.TransactionModel{
 			ID:                  bson.NewObjectID(),
+			DriverID:            driverID,
 			Amount:              d.Amount,
-			Type:                d.Type,
+			Type:                types.TransactionPayout,
 			Status:              types.PaymentStatusPending,
 			DriverRecipientCode: d.DriverRecipientCode,
 			TransferFee:         d.TransferFee,
+			PayoutSeq:           &d.PayoutSeq,
 			CreatedAt:           time.Now(),
 			UpdatedAt:           time.Now(),
-		})
+		}
+		txns = append(txns, txn)
+		objectIDs = append(objectIDs, txn.ID)
+		ids = append(ids, txn.ID.Hex())
 	}
 
-	result, err := r.txnColl.InsertMany(ctx, txns)
-	if err != nil {
+	// Unordered, so one payout that is already claimed doesn't block the others
+	_, err := r.txnColl.InsertMany(ctx, txns, options.InsertMany().SetOrdered(false))
+	if err == nil {
+		return ids, nil
+	}
+
+	claimed, ok := duplicateInsertIndexes(err)
+	if !ok {
 		log.Error().Err(err).Str("collection", "transactions").Msg("Database insert error")
+
+		// Nothing has been sent to the provider yet. Release whatever was inserted,
+		// or those payouts would look like they are in flight forever.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, delErr := r.txnColl.DeleteMany(cleanupCtx, bson.M{"_id": bson.M{"$in": objectIDs}}); delErr != nil {
+			log.Error().Err(delErr).Str("collection", "transactions").Msg("Failed to release payout claims")
+		}
 		return nil, err
 	}
 
-	var ids []string
-	for _, id := range result.InsertedIDs {
-		ids = append(ids, id.(bson.ObjectID).Hex())
+	for _, i := range claimed {
+		ids[i] = ""
 	}
 
 	return ids, nil
+}
+
+// duplicateInsertIndexes returns the positions of the rejected documents, or false
+// if anything other than duplicate keys went wrong.
+func duplicateInsertIndexes(err error) ([]int, bool) {
+	var bulkErr mongo.BulkWriteException
+	if !errors.As(err, &bulkErr) || bulkErr.WriteConcernError != nil || len(bulkErr.WriteErrors) == 0 {
+		return nil, false
+	}
+
+	indexes := make([]int, 0, len(bulkErr.WriteErrors))
+	for _, writeErr := range bulkErr.WriteErrors {
+		if !mongo.IsDuplicateKeyError(writeErr.WriteError) {
+			return nil, false
+		}
+		indexes = append(indexes, writeErr.Index)
+	}
+
+	return indexes, true
 }
 
 func (r *PaymentRepository) UpdateTransaction(ctx context.Context, txnId string, status types.PaymentStatus, provider types.PaymentProvider) error {
