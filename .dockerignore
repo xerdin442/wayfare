@@ -8,3 +8,6 @@ Makefile
 Tiltfile
 *.log
 .vscode/
+.env
+AGENTS.md
+CLAUDE.md

@@ -64,6 +64,8 @@ Clone this repository and follow the instructions to set up the project locally:
 
 - When all services are running, the API gateway will be available at: `http://localhost:8080`
 - After making updates to a service, rebuild and restart using: `docker compose up -d --no-deps --build <service-name>` (e.g., `docker compose up -d --no-deps --build api-gateway`)
+- Only the API gateway is reachable from other machines. Databases, RabbitMQ and the monitoring tools are published on `127.0.0.1` for local use.
+- Infrastructure images are pinned in `docker-compose.yml`. Before changing the MongoDB version, check its upgrade path, because existing data volumes can stop it from starting.
 - To stop all services, use: `docker compose down` (To remove data volumes, use `docker compose down -v`)
 
 ### 5. Seed Database
