@@ -22,6 +22,7 @@ type driverRepository interface {
 	GetDriverByID(ctx context.Context, driverId string) (*models.DriverModel, error)
 	GetEligibleDriverIDs(ctx context.Context, driverIDs []string, packageSlug types.CarPackage) ([]string, error)
 	UpdateDriverDetails(ctx context.Context, driverId string, data *repo.DriverUpdateData) error
+	ConfirmPayout(ctx context.Context, c *repo.PayoutConfirmation) error
 	ResetPendingPayout(ctx context.Context, recipientCode string) error
 }
 
@@ -297,8 +298,16 @@ func (h *DriverEventsHandler) HandleDriverUpdate(ctx context.Context, p messagin
 		return err
 	}
 
-	// Payout confirmations only need the recipient code. Handling them before any
-	// driver lookup keeps a send from failing on a missing or invalid driver ID.
+	// Payout confirmations are handled before any driver lookup, because older
+	// payouts only identify the driver by recipient code.
+	if payload.PayoutAmount > 0 {
+		return h.repo.ConfirmPayout(ctx, &repo.PayoutConfirmation{
+			DriverID:      payload.DriverID,
+			RecipientCode: payload.RecipientCode,
+			Amount:        payload.PayoutAmount,
+			PayoutSeq:     payload.PayoutSeq,
+		})
+	}
 	if payload.RecipientCode != "" {
 		return h.repo.ResetPendingPayout(ctx, payload.RecipientCode)
 	}

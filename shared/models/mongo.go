@@ -96,6 +96,7 @@ type DriverModel struct {
 	LifetimeRatingAvg     float64            `bson:"lifetime_rating_avg"`
 	AvailableBalance      int64              `bson:"available_balance"`
 	PendingPayout         int64              `bson:"pending_payout"`
+	PayoutSeq             int64              `bson:"payout_seq"` // number of confirmed payouts
 	PendingReturns        int64              `bson:"pending_returns"`
 	OutstandingReturns    int64              `bson:"outstanding_returns"`
 	TransferRecipientCode string             `bson:"transfer_recipient_code"`
@@ -128,6 +129,7 @@ type TransactionModel struct {
 	Status              types.PaymentStatus   `bson:"status"`
 	Type                types.TransactionType `bson:"type"`
 	TransferFee         int64                 `bson:"transfer_fee,omitempty"`
+	PayoutSeq           *int64                `bson:"payout_seq,omitempty"` // nil if created before payouts were numbered
 	CreatedAt           time.Time             `bson:"created_at"`
 	UpdatedAt           time.Time             `bson:"updated_at"`
 }

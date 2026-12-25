@@ -46,6 +46,7 @@ func (h *DriverTasksHandler) ProcessDriverPayouts(ctx context.Context) error {
 				DriverID:      d.ID.Hex(),
 				RecipientCode: d.TransferRecipientCode,
 				Amount:        d.PendingPayout,
+				PayoutSeq:     d.PayoutSeq,
 			})
 		}
 
