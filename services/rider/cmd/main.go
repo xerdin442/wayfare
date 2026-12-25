@@ -13,6 +13,7 @@ import (
 	"github.com/xerdin442/wayfare/services/rider/internal/secrets"
 	"github.com/xerdin442/wayfare/services/rider/internal/server"
 	"github.com/xerdin442/wayfare/services/rider/internal/service"
+	"github.com/xerdin442/wayfare/shared/health"
 	"github.com/xerdin442/wayfare/shared/metrics"
 	"github.com/xerdin442/wayfare/shared/storage"
 	"github.com/xerdin442/wayfare/shared/tracing"
@@ -73,7 +74,9 @@ func main() {
 
 	g.Go(func() error {
 		log.Info().Msg("Starting metrics server...")
-		return metrics.Serve(ctx, ":2112")
+		return metrics.Serve(ctx, ":2112", health.Checks{
+			"mongodb": health.Mongo(database),
+		})
 	})
 
 	tlsOpts, err := util.ServerOptions(env.Environment, util.TLSConfig{

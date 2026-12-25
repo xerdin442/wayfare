@@ -1,14 +1,18 @@
 package ws
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/xerdin442/wayfare/shared/metrics"
 	"github.com/xerdin442/wayfare/shared/types"
 	"github.com/xerdin442/wayfare/shared/util"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 )
 
 const (
@@ -158,4 +162,28 @@ func (h *Hub) Get(userID string) (*Client, bool) {
 
 	c, ok := h.clients[userID]
 	return c, ok
+}
+
+// RegisterMetrics reports the number of open connections for each role.
+func (h *Hub) RegisterMetrics() {
+	metrics.NewGauge("websocket.connections", "Open WebSocket connections on this replica",
+		func(_ context.Context, o metric.Int64Observer) error {
+			for role, count := range h.countByRole() {
+				o.Observe(count, metric.WithAttributes(attribute.String("role", string(role))))
+			}
+			return nil
+		},
+	)
+}
+
+// countByRole includes roles without connections, so their series drop to zero.
+func (h *Hub) countByRole() map[types.UserRole]int64 {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	counts := map[types.UserRole]int64{types.RoleDriver: 0, types.RoleRider: 0}
+	for _, c := range h.clients {
+		counts[c.Role]++
+	}
+	return counts
 }
