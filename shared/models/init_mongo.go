@@ -389,6 +389,7 @@ func CreateDriversCollection(db *mongo.Database, name string) (*mongo.Collection
 			"lifetime_rating_avg":     ratingSchema,
 			"available_balance":       integerSchema,
 			"pending_payout":          integerSchema,
+			"payout_seq":              integerSchema,
 			"pending_returns":         integerSchema,
 			"outstanding_returns":     integerSchema,
 			"transfer_recipient_code": bson.M{"bsonType": "string"},
@@ -441,6 +442,7 @@ func CreateTransactionsCollection(db *mongo.Database, name string) (*mongo.Colle
 				"description": "must be a valid payment status value",
 			},
 			"transfer_fee": integerSchema,
+			"payout_seq":   integerSchema,
 		},
 	}
 
@@ -462,6 +464,22 @@ func CreateTransactionsCollection(db *mongo.Database, name string) (*mongo.Colle
 			{Key: "status", Value: 1},
 			{Key: "created_at", Value: -1},
 		}},
+
+		// Each numbered payout can be in flight or paid only once. Failed and reversed
+		// payouts fall out of the partial index, so the next run can retry them.
+		{
+			Keys: bson.D{{Key: "driver_id", Value: 1}, {Key: "payout_seq", Value: 1}},
+			Options: options.Index().
+				SetName("unique_live_payout_per_driver").
+				SetUnique(true).
+				SetPartialFilterExpression(bson.M{
+					"payout_seq": bson.M{"$exists": true},
+					"status": bson.M{"$in": []types.PaymentStatus{
+						types.PaymentStatusPending,
+						types.PaymentStatusSuccess,
+					}},
+				}),
+		},
 	}
 
 	return ensureCollection(context.Background(), db, name, jsonSchema, indexes)

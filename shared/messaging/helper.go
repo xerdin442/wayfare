@@ -51,6 +51,8 @@ type DriverUpdateQueuePayload struct {
 	DriverID                string             `json:"driver_id,omitempty"`
 	Status                  types.DriverStatus `json:"status,omitempty"`
 	RecipientCode           string             `json:"recipient_code,omitempty"`
+	PayoutAmount            int64              `json:"payout_amount,omitempty"`
+	PayoutSeq               *int64             `json:"payout_seq,omitempty"`
 	TripCountUpdate         bool               `json:"trip_count_update,omitempty"`
 	RideFare                int64              `json:"ride_fare,omitempty"`
 	Tip                     int64              `json:"tip,omitempty"`
@@ -89,10 +91,13 @@ type PaymentWebhookPayload struct {
 	FlutterwaveWebhook *contracts.FlutterwaveWebhookPayload `json:"flutterwave_webhook,omitempty"`
 }
 
+// DriverPayout is one payout of a driver's pending balance. PayoutSeq identifies it,
+// so a repeated message can't pay the same balance twice.
 type DriverPayout struct {
 	DriverID      string `json:"driver_id"`
 	RecipientCode string `json:"recipient_code"`
 	Amount        int64  `json:"amount"`
+	PayoutSeq     int64  `json:"payout_seq"`
 }
 
 type DriverPayoutPayload struct {
