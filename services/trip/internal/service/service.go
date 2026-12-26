@@ -63,7 +63,8 @@ func NewTripService(r tripRepository, q messaging.MessageBus, c tripCache, s *se
 
 func (s *TripService) getTripRoute(pickup, destination *pb.Coordinate) (*contracts.OsrmApiResponse, error) {
 	url := fmt.Sprintf(
-		"https://router.project-osrm.org/route/v1/driving/%f,%f;%f,%f?overview=full&geometries=geojson",
+		"%s/route/v1/driving/%f,%f;%f,%f?overview=full&geometries=geojson",
+		s.env.OsrmApiUrl,
 		pickup.Longitude, pickup.Latitude,
 		destination.Longitude, destination.Latitude,
 	)
@@ -103,8 +104,8 @@ func (s *TripService) getTripRoute(pickup, destination *pb.Coordinate) (*contrac
 
 func (s *TripService) checkWeatherConditions(pickupCoords orb.Point) (float64, error) {
 	url := fmt.Sprintf(
-		"https://api.openweathermap.org/data/2.5/weather?lat=%f&lon=%f&appid=%s",
-		pickupCoords.Lat(), pickupCoords.Lon(), s.env.OpenweatherApiKey,
+		"%s/data/2.5/weather?lat=%f&lon=%f&appid=%s",
+		s.env.OpenweatherApiUrl, pickupCoords.Lat(), pickupCoords.Lon(), s.env.OpenweatherApiKey,
 	)
 
 	httpResp, err := s.httpClient.Get(url)

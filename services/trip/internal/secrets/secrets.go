@@ -16,6 +16,8 @@ type Secrets struct {
 	AmqpUri                string
 	TraceCollectorEndpoint string
 	OpenweatherApiKey      string
+	OpenweatherApiUrl      string
+	OsrmApiUrl             string
 	GrpcTLSCertFile        string
 	GrpcTLSKeyFile         string
 }
@@ -29,6 +31,8 @@ func Load() *Secrets {
 		AmqpUri:                getStr("AMQP_URI"),
 		TraceCollectorEndpoint: getStr("TRACE_COLLECTOR_ENDPOINT"),
 		OpenweatherApiKey:      getStr("OPENWEATHER_API_KEY"),
+		OpenweatherApiUrl:      getStrOr("OPENWEATHER_API_URL", "https://api.openweathermap.org"),
+		OsrmApiUrl:             getStrOr("OSRM_API_URL", "https://router.project-osrm.org"),
 		GrpcTLSCertFile:        os.Getenv("GRPC_TLS_CERT_FILE"),
 		GrpcTLSKeyFile:         os.Getenv("GRPC_TLS_KEY_FILE"),
 	}
@@ -42,6 +46,13 @@ func getStr(key string) string {
 	}
 
 	return value
+}
+
+func getStrOr(key, fallback string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	return fallback
 }
 
 func getInt(key string) int {
