@@ -392,3 +392,35 @@ func TestHandleDriverUpdateCashRecordsOnlyCommission(t *testing.T) {
 		t.Fatalf("unexpected analytics split: driver=%s platform=%s", event.DriverSplit, event.PlatformSplit)
 	}
 }
+
+func TestHandleDriverUpdateClearsOutstandingReturns(t *testing.T) {
+	var got *repo.DriverUpdateData
+	h := NewDriverEventsHandler(&stubDriverRepo{
+		update: func(_ context.Context, id string, data *repo.DriverUpdateData) error {
+			if id != "driver-1" {
+				t.Fatalf("updated driver %q", id)
+			}
+			got = data
+			return nil
+		},
+	}, &stubBus{}, nil)
+
+	if err := h.HandleDriverUpdate(context.Background(), driverUpdateDelivery(t, messaging.DriverUpdateQueuePayload{
+		DriverID: "driver-1", OutstandingReturnsReset: true,
+	})); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := (repo.DriverUpdateData{OutstandingReturnsReset: true}); got == nil || *got != want {
+		t.Fatalf("update = %+v, want %+v", got, want)
+	}
+}
+
+func TestHandleDriverUpdateRejectsMissingDriver(t *testing.T) {
+	h := NewDriverEventsHandler(&stubDriverRepo{}, &stubBus{}, nil)
+
+	if err := h.HandleDriverUpdate(context.Background(), driverUpdateDelivery(t, messaging.DriverUpdateQueuePayload{
+		Status: types.DriverStatusOnline,
+	})); err == nil {
+		t.Fatal("expected an update without a driver to fail")
+	}
+}
