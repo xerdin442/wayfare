@@ -1,0 +1,34 @@
+# Overrides for the end-to-end test, applied on top of the main compose file. Ports are
+# assigned by Docker, so the test can run next to a development stack.
+x-test-env: &test-env
+  env_file: !override
+    - ${E2E_ENV_FILE}
+  # Lets the services reach the fake providers, which run inside the test
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+
+services:
+  redis:
+    ports: !override []
+
+  rabbitmq:
+    ports: !override
+      - "127.0.0.1::5672"
+
+  mongodb:
+    ports: !override
+      - "127.0.0.1::27017"
+
+  clickhouse:
+    ports: !override
+      - "127.0.0.1::9000"
+
+  api-gateway:
+    <<: *test-env
+    ports: !override
+      - "127.0.0.1::8080"
+
+  trip-service: *test-env
+  driver-service: *test-env
+  rider-service: *test-env
+  payment-service: *test-env

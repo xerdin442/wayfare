@@ -11,3 +11,7 @@ compile-proto:
 		--go-grpc_out=$(GO_OUT) \
 		--go-grpc_opt=paths=source_relative \
 		$(PROTO_SRC)
+
+.PHONY: e2e
+e2e:
+	go test -tags e2e -count=1 -v -timeout 20m ./tests/e2e
