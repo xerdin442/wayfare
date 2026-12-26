@@ -106,10 +106,14 @@ func buildTripService(repo *tripRepoStub, cache *cacheStub, bus *mockBus) *TripS
 		bus = &mockBus{}
 	}
 	return &TripService{
-		repo:       repo,
-		queue:      bus,
-		cache:      cache,
-		env:        &secrets.Secrets{OpenweatherApiKey: "test-key"},
+		repo:  repo,
+		queue: bus,
+		cache: cache,
+		env: &secrets.Secrets{
+			OpenweatherApiKey: "test-key",
+			OpenweatherApiUrl: "https://api.openweathermap.org",
+			OsrmApiUrl:        "https://router.project-osrm.org",
+		},
 		httpClient: http.DefaultClient,
 	}
 }
