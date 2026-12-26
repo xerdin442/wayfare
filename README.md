@@ -94,6 +94,12 @@ Every service also serves these on port `2112`, inside the Docker network only:
 | `wayfare_payments_settled_total` | `type`, `provider`, `status` | Transactions that reached a final status |
 | `wayfare_websocket_connections` | `role` | Open WebSocket connections |
 
+### 7. Run the Tests
+
+- `go test ./...` runs the unit tests. They need no running services.
+- `make e2e` runs a card trip from preview to driver payout against the real services and databases. It needs Docker Compose 2.24.4 or later.
+  > It starts its own stack on separate ports and removes it afterwards, so it can run next to a development stack. It doesn't read `.env`, and OSRM, OpenWeatherMap and Paystack are replaced by local stand-ins, so no keys are needed.
+
 ## Endpoints
 
 All endpoints are prefixed with `/api/v1` except system and websocket endpoints.
