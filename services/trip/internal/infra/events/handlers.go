@@ -17,12 +17,16 @@ import (
 	"github.com/xerdin442/wayfare/shared/util"
 )
 
+type tripRepository interface {
+	UpdateTrip(ctx context.Context, tripId string, data *repo.TripUpdateData) (*models.TripModel, bool, error)
+}
+
 type TripEventsHandler struct {
-	repo *repo.TripRepository
+	repo tripRepository
 	bus  messaging.MessageBus
 }
 
-func NewTripEventsHandler(r *repo.TripRepository, b messaging.MessageBus) *TripEventsHandler {
+func NewTripEventsHandler(r tripRepository, b messaging.MessageBus) *TripEventsHandler {
 	return &TripEventsHandler{
 		repo: r,
 		bus:  b,
