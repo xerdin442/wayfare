@@ -74,8 +74,17 @@ type TripModel struct {
 	Rating       int32            `bson:"rating,omitempty"`
 	RiderComment string           `bson:"rider_comment,omitempty"`
 	DriverTip    int64            `bson:"driver_tip,omitempty"`
+	DriverCredit *DriverCredit    `bson:"driver_credit,omitempty"` // set until the driver has been credited
 	CreatedAt    time.Time        `bson:"created_at"`
 	UpdatedAt    time.Time        `bson:"updated_at"`
+}
+
+// DriverCredit is what a completed trip still has to send to its driver. It is saved in
+// the same write that completes the trip, so a failed publish can't lose it.
+type DriverCredit struct {
+	CashPayment    bool  `bson:"cash_payment"`
+	Tip            int64 `bson:"tip"`
+	TransactionFee int64 `bson:"transaction_fee"`
 }
 
 type DriverModel struct {
@@ -98,6 +107,7 @@ type DriverModel struct {
 	PendingPayout         int64              `bson:"pending_payout"`
 	PayoutSeq             int64              `bson:"payout_seq"`                 // number of confirmed payouts
 	ReversedPayouts       []string           `bson:"reversed_payouts,omitempty"` // references of payouts returned to pending_payout
+	CreditedTrips         []bson.ObjectID    `bson:"credited_trips,omitempty"`   // most recent trips credited, so none is credited twice
 	PendingReturns        int64              `bson:"pending_returns"`
 	OutstandingReturns    int64              `bson:"outstanding_returns"`
 	TransferRecipientCode string             `bson:"transfer_recipient_code"`

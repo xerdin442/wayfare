@@ -291,6 +291,15 @@ func CreateTripsCollection(db *mongo.Database, name string) (*mongo.Collection, 
 			"rating":        bson.M{"bsonType": bson.A{"int", "long"}, "minimum": 1, "maximum": 5},
 			"rider_comment": bson.M{"bsonType": "string"},
 			"driver_tip":    integerSchema,
+			"driver_credit": bson.M{
+				"bsonType": "object",
+				"required": []string{"cash_payment", "tip", "transaction_fee"},
+				"properties": bson.M{
+					"cash_payment":    bson.M{"bsonType": "bool"},
+					"tip":             integerSchema,
+					"transaction_fee": integerSchema,
+				},
+			},
 		},
 	}
 
@@ -391,6 +400,7 @@ func CreateDriversCollection(db *mongo.Database, name string) (*mongo.Collection
 			"pending_payout":          integerSchema,
 			"payout_seq":              integerSchema,
 			"reversed_payouts":        bson.M{"bsonType": "array", "items": bson.M{"bsonType": "string"}},
+			"credited_trips":          bson.M{"bsonType": "array", "items": bson.M{"bsonType": "objectId"}},
 			"pending_returns":         integerSchema,
 			"outstanding_returns":     integerSchema,
 			"transfer_recipient_code": bson.M{"bsonType": "string"},
