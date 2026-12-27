@@ -80,20 +80,43 @@ type stubTripRepo struct {
 	applied bool
 	err     error
 	updates []*repo.TripUpdateData
+	cleared int
 }
 
+// UpdateTrip stores the credit and reports repeats as not applied, like the real repository.
 func (s *stubTripRepo) UpdateTrip(_ context.Context, _ string, data *repo.TripUpdateData) (*models.TripModel, bool, error) {
 	s.updates = append(s.updates, data)
-	return s.trip, s.applied, s.err
+	if s.err != nil {
+		return s.trip, false, s.err
+	}
+	applied := s.applied
+	if applied && data.DriverCredit != nil {
+		s.trip.DriverCredit = data.DriverCredit
+		s.applied = false
+	}
+	trip := *s.trip
+	return &trip, applied, nil
+}
+
+func (s *stubTripRepo) ClearDriverCredit(context.Context, string) error {
+	s.cleared++
+	s.trip.DriverCredit = nil
+	return nil
 }
 
 type stubBus struct {
+	failKey  string   // the next message with this key fails to publish
 	keys     []string // exchange and routing key of each message
 	messages []messaging.AmqpMessage
 }
 
 func (b *stubBus) PublishMessage(_ context.Context, exchange messaging.AmqpExchange, routingKey messaging.AmqpEvent, msg messaging.AmqpMessage) error {
-	b.keys = append(b.keys, busKey(exchange, routingKey))
+	key := busKey(exchange, routingKey)
+	if key == b.failKey {
+		b.failKey = ""
+		return errors.New("broker unavailable")
+	}
+	b.keys = append(b.keys, key)
 	b.messages = append(b.messages, msg)
 	return nil
 }
@@ -151,7 +174,7 @@ func TestHandleTripUpdateCompletionCreditsDriver(t *testing.T) {
 			name:    "card",
 			payload: messaging.TripUpdateQueuePayload{TripID: "trip-1", Rating: 5, DriverTip: 20_000, TransactionFee: 7_500},
 			want: messaging.DriverUpdateQueuePayload{
-				DriverID: driverID.Hex(), Status: types.DriverStatusOnline, TripCountUpdate: true,
+				DriverID: driverID.Hex(), Status: types.DriverStatusOnline, TripCountUpdate: true, TripID: "trip-1",
 				RideFare: 500_000, Tip: 20_000, TransactionFee: 7_500, BalanceUpdate: true,
 			},
 		},
@@ -159,7 +182,7 @@ func TestHandleTripUpdateCompletionCreditsDriver(t *testing.T) {
 			name:    "cash",
 			payload: messaging.TripUpdateQueuePayload{TripID: "trip-1", CashPayment: true},
 			want: messaging.DriverUpdateQueuePayload{
-				DriverID: driverID.Hex(), Status: types.DriverStatusOnline, TripCountUpdate: true,
+				DriverID: driverID.Hex(), Status: types.DriverStatusOnline, TripCountUpdate: true, TripID: "trip-1",
 				RideFare: 500_000, PendingReturnsUpdate: true,
 			},
 		},
@@ -187,6 +210,9 @@ func TestHandleTripUpdateCompletionCreditsDriver(t *testing.T) {
 			bus.decode(t, 0, &got)
 			if got != tt.want {
 				t.Fatalf("driver update = %+v, want %+v", got, tt.want)
+			}
+			if tripRepo.cleared != 1 || tripRepo.trip.DriverCredit != nil {
+				t.Fatal("the credit is still marked as unsent")
 			}
 		})
 	}
@@ -290,5 +316,50 @@ func TestHandleTripUpdateRejectsOutOfRangeRatingBeforeUpdating(t *testing.T) {
 		if len(tripRepo.updates) != 0 {
 			t.Fatalf("rating %d reached the trip: %+v", rating, tripRepo.updates)
 		}
+	}
+}
+
+func TestHandleTripUpdateRetryFinishesInterruptedCompletion(t *testing.T) {
+	driverID := bson.NewObjectID()
+	driverMessageKey := busKey(messaging.GatewayExchange, messaging.AmqpEvent("user."+driverID.Hex()))
+
+	for _, failKey := range []string{driverUpdateKey, driverMessageKey, analyticsKey} {
+		t.Run(failKey, func(t *testing.T) {
+			tripRepo := &stubTripRepo{applied: true, trip: &models.TripModel{
+				DriverID: driverID, RideFare: 500_000, Status: types.TripStatusCompleted,
+			}}
+			h := NewTripEventsHandler(tripRepo, &stubBus{failKey: failKey})
+
+			cash := tripDelivery(t, messaging.TripCmdCompleted, messaging.TripUpdateQueuePayload{TripID: "trip-1", CashPayment: true})
+			if err := h.HandleTripUpdate(context.Background(), cash); err == nil || retry.IsPermanent(err) {
+				t.Fatalf("expected a retryable error, got %v", err)
+			}
+			if tripRepo.cleared != 0 {
+				t.Fatal("the credit was cleared before everything was sent")
+			}
+
+			// A card payment that arrives first must not turn the cash trip into a card credit
+			bus := &stubBus{}
+			h.bus = bus
+			card := tripDelivery(t, messaging.TripCmdCompleted, messaging.TripUpdateQueuePayload{TripID: "trip-1", DriverTip: 20_000, TransactionFee: 7_500})
+			if err := h.HandleTripUpdate(context.Background(), card); err != nil {
+				t.Fatalf("retry failed: %v", err)
+			}
+			bus.requireKeys(t, driverUpdateKey, driverMessageKey, analyticsKey)
+
+			var got messaging.DriverUpdateQueuePayload
+			bus.decode(t, 0, &got)
+			if !got.PendingReturnsUpdate || got.BalanceUpdate || got.Tip != 0 || got.TripID != "trip-1" {
+				t.Fatalf("expected the stored cash credit, got %+v", got)
+			}
+
+			// Once everything is sent, repeats do nothing
+			if err := h.HandleTripUpdate(context.Background(), cash); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(bus.keys) != 3 || tripRepo.cleared != 1 {
+				t.Fatalf("a repeated completion published %v", bus.keys[3:])
+			}
+		})
 	}
 }
