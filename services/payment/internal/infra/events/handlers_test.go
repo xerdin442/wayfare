@@ -3,6 +3,7 @@ package events
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -99,11 +100,16 @@ func (s *cacheStub) Set(ctx context.Context, key string, value interface{}, expi
 }
 
 type busStub struct {
-	events   []messaging.AmqpEvent
-	messages []messaging.AmqpMessage
+	failEvent messaging.AmqpEvent // the next message with this event fails to publish
+	events    []messaging.AmqpEvent
+	messages  []messaging.AmqpMessage
 }
 
 func (s *busStub) PublishMessage(ctx context.Context, exchange messaging.AmqpExchange, routingKey messaging.AmqpEvent, msg messaging.AmqpMessage) error {
+	if routingKey == s.failEvent {
+		s.failEvent = ""
+		return errors.New("broker unavailable")
+	}
 	s.events = append(s.events, routingKey)
 	s.messages = append(s.messages, msg)
 	return nil
