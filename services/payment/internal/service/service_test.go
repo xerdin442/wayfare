@@ -446,12 +446,18 @@ func TestPayInitiate_RideFare_ChangedAmountOpensNewSession(t *testing.T) {
 		Email:     "user@test.com",
 		TxnType:   string(types.TransactionRideFare),
 		DriverTip: 200,
+
+		TripRating:   4,
+		RiderComment: "great",
 	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if created == nil || created.ExpectedAmount != trip.RideFare+20000 {
 		t.Fatalf("expected a new transaction for the new total, got %+v", created)
+	}
+	if created.UserID != trip.UserID.Hex() || created.TripRating != 4 || created.RiderComment != "great" {
+		t.Fatalf("the rider and their rating were not stored: %+v", created)
 	}
 	if resp.CheckoutUrl != "https://checkout.paystack.com/test" {
 		t.Fatalf("expected a new checkout url, got %s", resp.CheckoutUrl)

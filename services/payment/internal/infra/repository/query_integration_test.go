@@ -50,14 +50,18 @@ func payout(driverID string, seq int64) CreateTransactionData {
 
 func TestRideFareTransactionLifecycle(t *testing.T) {
 	ctx, r := context.Background(), NewPaymentRepository(mongotest.Database(t))
-	tripID := bson.NewObjectID().Hex()
+	tripID, riderID := bson.NewObjectID().Hex(), bson.NewObjectID().Hex()
 
 	id := createTransaction(t, r, CreateTransactionData{
 		TripID: tripID, Amount: 500_000, ExpectedAmount: 520_000, Type: types.TransactionRideFare,
+		UserID: riderID, TripRating: 5, RiderComment: "Smooth ride",
 	})
 	txn := getTransaction(t, r, id)
 	if txn.TripID.Hex() != tripID || txn.Amount != 500_000 || txn.ExpectedAmount != 520_000 || txn.Status != types.PaymentStatusPending {
 		t.Fatalf("stored transaction differs: %+v", txn)
+	}
+	if txn.UserID.Hex() != riderID || txn.TripRating != 5 || txn.RiderComment != "Smooth ride" {
+		t.Fatalf("stored rating differs: %+v", txn)
 	}
 	if paid, err := r.HasSuccessfulTransaction(ctx, tripID); paid || err != nil {
 		t.Fatalf("a pending transaction counted as paid (err: %v)", err)

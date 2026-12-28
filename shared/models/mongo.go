@@ -133,6 +133,9 @@ type TransactionModel struct {
 	TripID              bson.ObjectID         `bson:"trip_id,omitempty"`
 	DriverID            bson.ObjectID         `bson:"driver_id,omitempty"`
 	DriverRecipientCode string                `bson:"driver_recipient_code,omitempty"`
+	UserID              bson.ObjectID         `bson:"user_id,omitempty"` // the rider, for ride fares
+	TripRating          int32                 `bson:"trip_rating,omitempty"`
+	RiderComment        string                `bson:"rider_comment,omitempty"`
 	Provider            types.PaymentProvider `bson:"provider,omitempty"`
 	Amount              int64                 `bson:"amount"`
 	ExpectedAmount      int64                 `bson:"expected_amount,omitempty"`

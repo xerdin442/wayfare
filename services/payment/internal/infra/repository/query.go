@@ -26,6 +26,9 @@ type CreateTransactionData struct {
 	TripID              string
 	DriverID            string
 	DriverRecipientCode string
+	UserID              string // the rider, for ride fares
+	TripRating          int32
+	RiderComment        string
 	Amount              int64
 	ExpectedAmount      int64
 	Type                types.TransactionType
@@ -110,6 +113,8 @@ func (r *PaymentRepository) CreateTransaction(ctx context.Context, data *CreateT
 		ExpectedAmount: data.ExpectedAmount,
 		Type:           data.Type,
 		Status:         cmp.Or(data.Status, types.PaymentStatusPending),
+		TripRating:     data.TripRating,
+		RiderComment:   data.RiderComment,
 		CreatedAt:      time.Now(),
 		UpdatedAt:      time.Now(),
 	}
@@ -127,6 +132,15 @@ func (r *PaymentRepository) CreateTransaction(ctx context.Context, data *CreateT
 		}
 
 		txn.TripID = tripIDHex
+	}
+
+	if data.UserID != "" {
+		userIDHex, err := bson.ObjectIDFromHex(data.UserID)
+		if err != nil {
+			log.Error().Err(err).Str("id", data.UserID).Msg("Invalid user ID")
+			return "", err
+		}
+		txn.UserID = userIDHex
 	}
 
 	if data.DriverID != "" {

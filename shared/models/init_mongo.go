@@ -437,6 +437,9 @@ func CreateTransactionsCollection(db *mongo.Database, name string) (*mongo.Colle
 			"trip_id":               bson.M{"bsonType": "objectId"},
 			"driver_id":             bson.M{"bsonType": "objectId"},
 			"driver_recipient_code": bson.M{"bsonType": "string"},
+			"user_id":               bson.M{"bsonType": "objectId"},
+			"trip_rating":           bson.M{"bsonType": bson.A{"int", "long"}, "minimum": 1, "maximum": 5},
+			"rider_comment":         bson.M{"bsonType": "string"},
 			"type": bson.M{
 				"enum":        []string{"ride_fare", "payout", "returns"},
 				"description": "must be a valid transaction type",
