@@ -79,6 +79,14 @@ func (s *stack) paystackWebhook(event string, data map[string]any) {
 	}, json.RawMessage(raw), nil)
 }
 
+// flutterwaveWebhook sends a completed charge the way Flutterwave would.
+func (s *stack) flutterwaveWebhook(charge map[string]any) {
+	s.t.Helper()
+
+	s.call(http.MethodPost, "/api/v1/payment/callback", map[string]string{"verif-hash": flutterwaveHash},
+		map[string]any{"event": "charge.completed", "data": charge, "event.type": "BANK_TRANSFER_TRANSACTION"}, nil)
+}
+
 // user is a logged-in rider or driver with an open WebSocket.
 type user struct {
 	t        *testing.T
