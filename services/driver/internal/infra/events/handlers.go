@@ -349,6 +349,7 @@ func (h *DriverEventsHandler) HandleDriverUpdate(ctx context.Context, p messagin
 	deltas := calculateDriverDeltas(payload, driverSplit)
 
 	updateData := &repo.DriverUpdateData{
+		TripID:                  payload.TripID,
 		Status:                  payload.Status,
 		TripCountUpdate:         payload.TripCountUpdate,
 		BalanceDelta:            deltas.balanceDelta,

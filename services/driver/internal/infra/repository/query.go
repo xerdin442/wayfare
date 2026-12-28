@@ -21,7 +21,12 @@ type DriverRepository struct {
 	driverColl *mongo.Collection
 }
 
+// maxCreditedTrips is how many credited trips are kept per driver. Repeats arrive within
+// minutes, or days when a dead-lettered message is replayed, so older trips can be dropped.
+const maxCreditedTrips = 200
+
 type DriverUpdateData struct {
+	TripID                  string // set when the update credits a trip
 	Status                  types.DriverStatus
 	TripCountUpdate         bool
 	BalanceDelta            int64
@@ -195,17 +200,16 @@ func (r *DriverRepository) CreateDriverAccount(ctx context.Context, details *pb.
 	return driver, nil
 }
 
-func (r *DriverRepository) UpdateDriverDetails(ctx context.Context, driverId string, data *DriverUpdateData) error {
+// driverDetailsUpdate builds a driver update. When it credits a trip, the trip is recorded
+// in the same write, which makes a repeated credit a no-op.
+func driverDetailsUpdate(driverId string, data *DriverUpdateData, now time.Time) (filter, update bson.M, err error) {
 	driverIdHex, err := bson.ObjectIDFromHex(driverId)
 	if err != nil {
-		log.Error().Err(err).Str("id", driverId).Msg("Invalid driver ID")
-		return err
+		return nil, nil, fmt.Errorf("invalid driver ID %q: %w", driverId, err)
 	}
+	filter = bson.M{"_id": driverIdHex}
 
-	setFields := bson.M{
-		"updated_at": time.Now(),
-	}
-
+	setFields := bson.M{"updated_at": now}
 	incFields := bson.M{}
 
 	if data.TripCountUpdate {
@@ -224,17 +228,43 @@ func (r *DriverRepository) UpdateDriverDetails(ctx context.Context, driverId str
 		setFields["status"] = data.Status
 	}
 
-	updateData := bson.M{
-		"$set": setFields,
-	}
-
+	update = bson.M{"$set": setFields}
 	if len(incFields) > 0 {
-		updateData["$inc"] = incFields
+		update["$inc"] = incFields
 	}
 
-	if _, err := r.driverColl.UpdateOne(ctx, bson.M{"_id": driverIdHex}, updateData); err != nil {
+	if data.TripID != "" {
+		tripIdHex, err := bson.ObjectIDFromHex(data.TripID)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid trip ID %q: %w", data.TripID, err)
+		}
+
+		filter["credited_trips"] = bson.M{"$ne": tripIdHex}
+		update["$push"] = bson.M{"credited_trips": bson.M{
+			"$each":  bson.A{tripIdHex},
+			"$slice": -maxCreditedTrips,
+		}}
+	}
+
+	return filter, update, nil
+}
+
+func (r *DriverRepository) UpdateDriverDetails(ctx context.Context, driverId string, data *DriverUpdateData) error {
+	filter, update, err := driverDetailsUpdate(driverId, data, time.Now())
+	if err != nil {
+		return err
+	}
+
+	result, err := r.driverColl.UpdateOne(ctx, filter, update)
+	if err != nil {
 		log.Error().Err(err).Str("collection", "drivers").Msg("Database update error")
 		return err
+	}
+	if result.MatchedCount == 0 {
+		log.Warn().
+			Str("driver_id", driverId).
+			Str("trip_id", data.TripID).
+			Msg("Trip is already credited or its driver does not exist")
 	}
 
 	return nil

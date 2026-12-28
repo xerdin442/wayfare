@@ -49,6 +49,7 @@ const (
 
 type DriverUpdateQueuePayload struct {
 	DriverID                string             `json:"driver_id,omitempty"`
+	TripID                  string             `json:"trip_id,omitempty"` // set on trip credits, so each trip is credited once
 	Status                  types.DriverStatus `json:"status,omitempty"`
 	RecipientCode           string             `json:"recipient_code,omitempty"`
 	PayoutAmount            int64              `json:"payout_amount,omitempty"`

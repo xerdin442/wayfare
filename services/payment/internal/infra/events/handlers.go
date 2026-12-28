@@ -99,7 +99,7 @@ func (h *PaymentEventsHandler) markTripAsCompleted(ctx context.Context, p *messa
 		messaging.TripCmdCompleted,
 		messaging.AmqpMessage{Data: tripServiceData},
 	); err != nil {
-		return fmt.Errorf("failed to publish %s event", messaging.TripCmdCompleted)
+		return fmt.Errorf("failed to publish %s event: %w", messaging.TripCmdCompleted, err)
 	}
 
 	return nil
@@ -211,7 +211,7 @@ func (h *PaymentEventsHandler) publishDriverUpdate(ctx context.Context, p messag
 		messaging.DriverCmdDetailsUpdate,
 		messaging.AmqpMessage{Data: data},
 	); err != nil {
-		return fmt.Errorf("failed to publish %s event", messaging.DriverCmdDetailsUpdate)
+		return fmt.Errorf("failed to publish %s event: %w", messaging.DriverCmdDetailsUpdate, err)
 	}
 
 	return nil
@@ -444,23 +444,10 @@ func (h *PaymentEventsHandler) settleCharge(
 ) error {
 	txnID := transaction.ID.Hex()
 
-	if err := h.repo.UpdateTransaction(ctx, txnID, status, provider); err != nil {
-		return err
-	}
-	telemetry.RecordSettled(ctx, transaction.Type, provider, status, 1)
-
-	userID := metadata.UserID
-	if userID == "" && !transaction.DriverID.IsZero() {
-		userID = transaction.DriverID.Hex()
-	}
-	if userID != "" {
-		if err := h.sendTransactionStatus(ctx, userID, status); err != nil {
-			log.Warn().Err(err).Str("txn_id", txnID).Msg("Failed to send transaction status to user")
-		}
-	}
-
 	tip := transactionExpectedAmount(transaction) - transaction.Amount
 
+	// Sent before the transaction is settled, because a retry skips settled transactions.
+	// Repeating either message has no further effect.
 	if status == types.PaymentStatusSuccess {
 		switch {
 		case transaction.Type == types.TransactionReturns && !transaction.DriverID.IsZero():
@@ -482,6 +469,21 @@ func (h *PaymentEventsHandler) settleCharge(
 			}); err != nil {
 				return err
 			}
+		}
+	}
+
+	if err := h.repo.UpdateTransaction(ctx, txnID, status, provider); err != nil {
+		return err
+	}
+	telemetry.RecordSettled(ctx, transaction.Type, provider, status, 1)
+
+	userID := metadata.UserID
+	if userID == "" && !transaction.DriverID.IsZero() {
+		userID = transaction.DriverID.Hex()
+	}
+	if userID != "" {
+		if err := h.sendTransactionStatus(ctx, userID, status); err != nil {
+			log.Warn().Err(err).Str("txn_id", txnID).Msg("Failed to send transaction status to user")
 		}
 	}
 
@@ -511,6 +513,15 @@ func (h *PaymentEventsHandler) HandleCashPayment(ctx context.Context, p messagin
 		return nil
 	}
 
+	// Sent before the transaction is created, because a retry skips paid trips. The trip
+	// service ignores a repeated completion.
+	if err := h.markTripAsCompleted(ctx, &messaging.TripUpdateQueuePayload{
+		TripID:      payload.TripID,
+		CashPayment: true,
+	}); err != nil {
+		return err
+	}
+
 	// Cash gets its own settled transaction. A pending card transaction for the
 	// trip is left pending, so a late webhook for it is still recorded.
 	txnID, err := h.repo.CreateTransaction(ctx, &repo.CreateTransactionData{
@@ -529,14 +540,6 @@ func (h *PaymentEventsHandler) HandleCashPayment(ctx context.Context, p messagin
 	// Send transaction status to rider
 	if err := h.sendTransactionStatus(ctx, payload.RiderID, types.PaymentStatusSuccess); err != nil {
 		log.Warn().Err(err).Msg("Failed to send transaction status to rider")
-	}
-
-	// Mark trip as completed
-	if err := h.markTripAsCompleted(ctx, &messaging.TripUpdateQueuePayload{
-		TripID:      payload.TripID,
-		CashPayment: true,
-	}); err != nil {
-		return err
 	}
 
 	// Update analytics

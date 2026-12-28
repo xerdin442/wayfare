@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -157,6 +158,31 @@ func (s *stack) runJob(name string) {
 	cmd.Env = append(os.Environ(), "MONGO_URI="+s.mongoURI, "AMQP_URI="+s.amqpURI)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		s.t.Fatalf("%s job failed: %v\n%s", name, err, out)
+	}
+}
+
+// publish sends a message to the services the way one of them would.
+func (s *stack) publish(event messaging.AmqpEvent, payload any) {
+	s.t.Helper()
+
+	data, err := json.Marshal(payload)
+	if err != nil {
+		s.t.Fatalf("failed to marshal payload: %v", err)
+	}
+	body, err := json.Marshal(messaging.AmqpMessage{Data: data})
+	if err != nil {
+		s.t.Fatalf("failed to marshal message: %v", err)
+	}
+	ch, err := s.broker.Channel()
+	if err != nil {
+		s.t.Fatalf("failed to open channel: %v", err)
+	}
+	defer ch.Close()
+
+	if err := ch.Publish(string(messaging.ServicesExchange), string(event), true, false, amqp.Publishing{
+		ContentType: "application/json", Body: body,
+	}); err != nil {
+		s.t.Fatalf("failed to publish %s: %v", event, err)
 	}
 }
 

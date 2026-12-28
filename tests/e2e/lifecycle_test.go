@@ -139,6 +139,21 @@ func TestCardTripFromPreviewToDriverPayout(t *testing.T) {
 		return d.AvailableBalance == driverEarnings && d.TotalCompletedTrips == 1 && d.Status == types.DriverStatusOnline
 	})
 
+	eventually(t, "the trip's credit to be marked as sent", func() error {
+		if trip := s.waitForTrip(started.TripID, types.TripStatusCompleted); trip.DriverCredit != nil {
+			return fmt.Errorf("still owed %+v", *trip.DriverCredit)
+		}
+		return nil
+	})
+
+	// The trip service sends a credit again when it can't tell whether the first one was
+	// delivered. The final checks would see a second credit
+	s.publish(messaging.DriverCmdDetailsUpdate, messaging.DriverUpdateQueuePayload{
+		DriverID: driverID.Hex(), TripID: started.TripID, Status: types.DriverStatusOnline,
+		TripCountUpdate: true, RideFare: rideFare, Tip: driverTip, BalanceUpdate: true,
+	})
+	s.waitForEmptyQueues()
+
 	// The nightly rollover makes the earnings payable, and the payout sends them once,
 	// even if the job runs again before the transfer is confirmed
 	s.runJob("rollover")

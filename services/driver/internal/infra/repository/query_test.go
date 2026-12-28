@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xerdin442/wayfare/shared/types"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 )
@@ -132,4 +133,40 @@ func hasInt32Zero(v any) bool {
 
 	value := reflect.ValueOf(v)
 	return value.Kind() == reflect.Int32 && value.Int() == 0
+}
+
+func TestDriverDetailsUpdateCreditsEachTripOnce(t *testing.T) {
+	driverID, tripID := bson.NewObjectID(), bson.NewObjectID()
+
+	filter, update, err := driverDetailsUpdate(driverID.Hex(), &DriverUpdateData{
+		TripID: tripID.Hex(), TripCountUpdate: true, BalanceDelta: 370_000, Status: types.DriverStatusOnline,
+	}, time.Now())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if want := (bson.M{"_id": driverID, "credited_trips": bson.M{"$ne": tripID}}); !reflect.DeepEqual(filter, want) {
+		t.Fatalf("filter = %v, want %v", filter, want)
+	}
+	if want := (bson.M{"available_balance": int64(370_000), "total_completed_trips": int32(1)}); !reflect.DeepEqual(update["$inc"], want) {
+		t.Fatalf("$inc = %v, want %v", update["$inc"], want)
+	}
+	if want := (bson.M{"credited_trips": bson.M{"$each": bson.A{tripID}, "$slice": -maxCreditedTrips}}); !reflect.DeepEqual(update["$push"], want) {
+		t.Fatalf("$push = %v, want %v", update["$push"], want)
+	}
+}
+
+func TestDriverDetailsUpdateWithoutTripIsUnconditional(t *testing.T) {
+	driverID := bson.NewObjectID()
+
+	filter, update, err := driverDetailsUpdate(driverID.Hex(), &DriverUpdateData{Status: types.DriverStatusBusy}, time.Now())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := (bson.M{"_id": driverID}); !reflect.DeepEqual(filter, want) {
+		t.Fatalf("filter = %v, want %v", filter, want)
+	}
+	if len(update) != 1 || update["$set"].(bson.M)["status"] != types.DriverStatusBusy {
+		t.Fatalf("unexpected update: %v", update)
+	}
 }

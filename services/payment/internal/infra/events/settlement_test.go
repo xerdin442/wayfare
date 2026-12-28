@@ -65,6 +65,61 @@ func TestHandleWebhook_PaystackFailedChargeLeavesTripUnpaid(t *testing.T) {
 	requireFailedPayment(t, repoStub, bus)
 }
 
+func TestHandleWebhook_FailedPublishLeavesChargeUnsettledForRetry(t *testing.T) {
+	returns := pendingRideFare()
+	returns.TripID, returns.DriverID, returns.Type = bson.ObjectID{}, bson.NewObjectID(), types.TransactionReturns
+
+	for _, tt := range []struct {
+		name  string
+		txn   *models.TransactionModel
+		event messaging.AmqpEvent
+	}{
+		{"ride fare", pendingRideFare(), messaging.TripCmdCompleted},
+		{"returns", returns, messaging.DriverCmdDetailsUpdate},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			repoStub, bus := &payoutRepoStub{txn: tt.txn}, &busStub{failEvent: tt.event}
+			h := NewPaymentEventsHandler(repoStub, bus, &cacheStub{}, &secrets.Secrets{})
+			delivery := paystackDelivery(t, fmt.Sprintf(
+				`{"event":"charge.success","data":{"reference":%q,"status":"success","amount":520050}}`, tt.txn.ID.Hex()))
+
+			if err := h.HandleWebhook(context.Background(), delivery); err == nil || retry.IsPermanent(err) {
+				t.Fatalf("expected a retryable error, got %v", err)
+			}
+			requireUnsettled(t, repoStub, bus)
+
+			if err := h.HandleWebhook(context.Background(), delivery); err != nil {
+				t.Fatalf("retry failed: %v", err)
+			}
+			if !slices.Contains(bus.events, tt.event) || len(repoStub.updatedTxn) != 1 {
+				t.Fatalf("the retry sent %v and settled %v", bus.events, repoStub.updatedTxn)
+			}
+		})
+	}
+}
+
+func TestHandleCashPayment_FailedPublishLeavesTripUnpaidForRetry(t *testing.T) {
+	repoStub, bus := &payoutRepoStub{}, &busStub{failEvent: messaging.TripCmdCompleted}
+	h := NewPaymentEventsHandler(repoStub, bus, &cacheStub{}, &secrets.Secrets{})
+	delivery := amqpDelivery(t, "payment.cash", messaging.CashPaymentPayload{
+		TripID: bson.NewObjectID().Hex(), RiderID: "rider-1", Amount: 500_000,
+	})
+
+	if err := h.HandleCashPayment(context.Background(), delivery); err == nil || retry.IsPermanent(err) {
+		t.Fatalf("expected a retryable error, got %v", err)
+	}
+	if len(repoStub.createdTxn) != 0 || len(bus.events) != 0 {
+		t.Fatalf("expected nothing to be recorded, got %+v and %v", repoStub.createdTxn, bus.events)
+	}
+
+	if err := h.HandleCashPayment(context.Background(), delivery); err != nil {
+		t.Fatalf("retry failed: %v", err)
+	}
+	if !slices.Contains(bus.events, messaging.TripCmdCompleted) || len(repoStub.createdTxn) != 1 {
+		t.Fatalf("the retry sent %v and recorded %+v", bus.events, repoStub.createdTxn)
+	}
+}
+
 func TestHandleWebhook_PaystackIgnoresSettledAndUnsupportedCharges(t *testing.T) {
 	tests := []struct {
 		name          string

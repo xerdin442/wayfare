@@ -53,6 +53,7 @@ type TripUpdateData struct {
 	Rating       int32
 	RiderComment string
 	DriverTip    int64
+	DriverCredit *models.DriverCredit
 }
 
 func NewTripRepository(db *mongo.Database) *TripRepository {
@@ -307,6 +308,9 @@ func (r *TripRepository) UpdateTrip(ctx context.Context, tripId string, data *Tr
 	if data.DriverTip != 0 {
 		updateData["driver_tip"] = data.DriverTip
 	}
+	if data.DriverCredit != nil {
+		updateData["driver_credit"] = data.DriverCredit
+	}
 
 	update := bson.M{
 		"$set": updateData,
@@ -345,6 +349,21 @@ func (r *TripRepository) UpdateTrip(ctx context.Context, tripId string, data *Tr
 	}
 
 	return trip, true, nil
+}
+
+// ClearDriverCredit records that the driver of a completed trip has been credited.
+func (r *TripRepository) ClearDriverCredit(ctx context.Context, tripId string) error {
+	tripIdHex, err := bson.ObjectIDFromHex(tripId)
+	if err != nil {
+		return fmt.Errorf("invalid trip ID %q: %w", tripId, err)
+	}
+
+	update := bson.M{"$unset": bson.M{"driver_credit": ""}}
+	if _, err := r.tripColl.UpdateOne(ctx, bson.M{"_id": tripIdHex}, update); err != nil {
+		return fmt.Errorf("failed to clear driver credit: %w", err)
+	}
+
+	return nil
 }
 
 func (r *TripRepository) UpdateDriverRatingAndTier(ctx context.Context) error {

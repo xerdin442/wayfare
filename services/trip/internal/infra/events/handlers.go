@@ -19,6 +19,7 @@ import (
 
 type tripRepository interface {
 	UpdateTrip(ctx context.Context, tripId string, data *repo.TripUpdateData) (*models.TripModel, bool, error)
+	ClearDriverCredit(ctx context.Context, tripId string) error
 }
 
 type TripEventsHandler struct {
@@ -63,27 +64,32 @@ func (h *TripEventsHandler) HandleTripUpdate(ctx context.Context, p messaging.Am
 		driverID = updatedTrip.DriverID.Hex()
 	}
 
-	// A duplicate or already-processed event has no side effects.
-	if !applied {
+	// A duplicate or already-processed event has no side effects, unless an earlier
+	// attempt completed the trip but couldn't finish crediting the driver.
+	credit := updatedTrip.DriverCredit
+	if !applied && (!completed || credit == nil) {
 		return nil
 	}
 
 	var driverStatus types.DriverStatus
 
-	// Only the update that actually completed the trip credits the driver.
 	if completed {
 		driverStatus = types.DriverStatusOnline
 
-		if driverID != "" {
+		if driverID == "" {
+			log.Warn().Str("trip_id", payload.TripID).Msg("Completed trip has no driver to credit")
+		} else if credit != nil {
+			// The stored credit is used because the event may be a repeat with other details
 			driverUpdate := messaging.DriverUpdateQueuePayload{
 				DriverID:        driverID,
+				TripID:          payload.TripID,
 				TripCountUpdate: true,
 				RideFare:        updatedTrip.RideFare,
-				Tip:             payload.DriverTip,
+				Tip:             credit.Tip,
 				Status:          driverStatus,
-				TransactionFee:  payload.TransactionFee,
+				TransactionFee:  credit.TransactionFee,
 			}
-			if payload.CashPayment {
+			if credit.CashPayment {
 				driverUpdate.PendingReturnsUpdate = true
 			} else {
 				driverUpdate.BalanceUpdate = true
@@ -102,8 +108,6 @@ func (h *TripEventsHandler) HandleTripUpdate(ctx context.Context, p messaging.Am
 			); err != nil {
 				return fmt.Errorf("failed to publish driver update: %w", err)
 			}
-		} else {
-			log.Warn().Str("trip_id", payload.TripID).Msg("Completed trip has no driver to credit")
 		}
 
 		gatewayData, err := json.Marshal(contracts.WebsocketMessage{
@@ -144,6 +148,14 @@ func (h *TripEventsHandler) HandleTripUpdate(ctx context.Context, p messaging.Am
 		return err
 	}
 
+	// Cleared last, so a failure above is retried from the start. The driver service
+	// credits each trip once, so sending the credit again is safe.
+	if completed {
+		if err := h.repo.ClearDriverCredit(ctx, payload.TripID); err != nil {
+			log.Warn().Err(err).Str("trip_id", payload.TripID).Msg("Driver was credited but the credit is still marked as unsent")
+		}
+	}
+
 	return nil
 }
 
@@ -181,6 +193,11 @@ func buildTripUpdate(event messaging.AmqpEvent, payload *messaging.TripUpdateQue
 	case messaging.TripCmdCompleted:
 		base.NewStatus = types.TripStatusCompleted
 		base.AllowedFrom = []types.TripStatus{types.TripStatusAwaitingPayment}
+		base.DriverCredit = &models.DriverCredit{
+			CashPayment:    payload.CashPayment,
+			Tip:            payload.DriverTip,
+			TransactionFee: payload.TransactionFee,
+		}
 		return base, true, nil
 	case messaging.TripCmdRated:
 		if payload.Rating < 1 || payload.Rating > 5 {
