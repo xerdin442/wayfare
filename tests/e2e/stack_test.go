@@ -26,6 +26,9 @@ const (
 	rootUser       = "e2e"
 	rootPassword   = "e2e-password"
 	paystackSecret = "e2e-paystack-secret"
+
+	flutterwaveSecret = "e2e-flutterwave-secret"
+	flutterwaveHash   = "e2e-flutterwave-hash"
 )
 
 // stack is the full set of services, running in its own compose project.
@@ -64,8 +67,8 @@ func startStack(t *testing.T, providersPort int) *stack {
 		"CLOUDINARY_API_KEY=unused",
 		"PAYSTACK_SECRET_KEY=" + paystackSecret,
 		"PAYSTACK_API_URL=" + providersURL,
-		"FLUTTERWAVE_VERIF_HASH=unused",
-		"FLUTTERWAVE_SECRET_KEY=unused",
+		"FLUTTERWAVE_VERIF_HASH=" + flutterwaveHash,
+		"FLUTTERWAVE_SECRET_KEY=" + flutterwaveSecret,
 		"FLUTTERWAVE_API_URL=" + providersURL,
 		"OPENWEATHER_API_KEY=unused",
 		"OPENWEATHER_API_URL=" + providersURL,
