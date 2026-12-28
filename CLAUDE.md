@@ -19,6 +19,7 @@ go build ./...
 go vet ./...
 go test ./...
 go test -race ./services/api-gateway/...   # after touching WebSocket code
+make integration                           # repositories against a temporary MongoDB, needs Docker
 make e2e                                   # full trip against a throwaway stack, needs Docker
 gofmt -l .                                 # should print nothing
 make compile-proto                         # after editing proto/
@@ -84,6 +85,7 @@ Single Go module (`github.com/xerdin442/wayfare`) with five services:
 - Use the standard `testing` package with hand-written stubs next to the code under test. Use `miniredis` for Redis.
 - Name tests after the behaviour: `TestHandleDriverUpdateCashRecordsOnlyCommission`.
 - Run `make e2e` after changing the trip, payment or payout flow. It lives in `tests/e2e` behind the `e2e` build tag, so `go test ./...` skips it.
+- Run `make integration` after changing a repository, model, validator or index, and cover the change in `query_integration_test.go`. These tests use the `integration` build tag and get an empty database from `shared/mongotest`.
 - Unit tests don't cover live Mongo, RabbitMQ, ClickHouse or the payment providers. Say so in the PR when a change depends on them.
 
 ## Configuration and secrets
