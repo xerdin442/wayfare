@@ -1,122 +1,92 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/xerdin442/wayfare/shared/contracts"
 	"github.com/xerdin442/wayfare/shared/messaging"
 	"github.com/xerdin442/wayfare/shared/types"
 )
 
-func TestHandlePaymentCallback_NoSignature(t *testing.T) {
+// sendWebhook posts a webhook to the callback route and returns the response status.
+func sendWebhook(t *testing.T, bus *mockBus, header, signature, body string) int {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 
-	bus := &mockBus{}
-	h := buildTestHandler(t, bus)
-	h.cfg.Env.PaystackSecretKey = "test-paystack-secret"
-
 	router := gin.New()
-	router.POST("/callback", h.HandlePaymentCallback)
+	router.POST("/callback", buildTestHandler(t, bus).HandlePaymentCallback)
 
-	req := httptest.NewRequest("POST", "/callback", strings.NewReader("{}"))
+	req := httptest.NewRequest("POST", "/callback", strings.NewReader(body))
+	if header != "" {
+		req.Header.Set(header, signature)
+	}
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
+	return w.Code
+}
 
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400, got %d", w.Code)
+func sendPaystackWebhook(t *testing.T, bus *mockBus, body string) int {
+	t.Helper()
+	return sendWebhook(t, bus, "x-paystack-signature", computeHMACSHA512("test-paystack-secret", body), body)
+}
+
+func sendFlutterwaveWebhook(t *testing.T, bus *mockBus, body string) int {
+	t.Helper()
+	return sendWebhook(t, bus, "verif-hash", "test-flw-hash", body)
+}
+
+func TestHandlePaymentCallback_RejectsInvalidWebhooks(t *testing.T) {
+	const (
+		paystack    = "x-paystack-signature"
+		flutterwave = "verif-hash"
+		charge      = `{"event":"charge.success","data":{"reference":"ref-123","amount":500000}}`
+	)
+	signed := func(body string) string { return computeHMACSHA512("test-paystack-secret", body) }
+
+	tests := []struct{ name, header, signature, body string }{
+		{"no signature", "", "", charge},
+		{"invalid paystack signature", paystack, "invalid", charge},
+		{"paystack signature made with another key", paystack, computeHMACSHA512("another-secret", charge), charge},
+		{"body changed after signing", paystack, signed(charge), strings.Replace(charge, "500000", "900000", 1)},
+		{"signed paystack body that isn't JSON", paystack, signed("event=charge.success"), "event=charge.success"},
+		{"unsupported paystack event", paystack, signed(`{"event":"refund.processed"}`), `{"event":"refund.processed"}`},
+		{"invalid flutterwave hash", flutterwave, "invalid", `{"event":"charge.completed"}`},
+		{"flutterwave body that isn't JSON", flutterwave, "test-flw-hash", "event=charge.completed"},
+		{"unsupported flutterwave event", flutterwave, "test-flw-hash", `{"event":"transfer.completed"}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bus := &mockBus{}
+			if code := sendWebhook(t, bus, tt.header, tt.signature, tt.body); code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d", code)
+			}
+			if len(bus.publishCalls) != 0 {
+				t.Fatalf("a rejected webhook was published: %+v", bus.publishCalls)
+			}
+		})
 	}
 }
 
-func TestHandlePaymentCallback_InvalidPaystackSignature(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	body := `{"event":"charge.success","data":{"reference":"ref-123"}}`
+// A provider only sends a webhook again when it gets an error back.
+func TestHandlePaymentCallback_AsksForRetryWhenPublishFails(t *testing.T) {
+	bus := &mockBus{publishFn: func(context.Context, messaging.AmqpExchange, messaging.AmqpEvent, messaging.AmqpMessage) error {
+		return errors.New("broker unavailable")
+	}}
 
-	bus := &mockBus{}
-	h := buildTestHandler(t, bus)
-	h.cfg.Env.PaystackSecretKey = "test-paystack-secret"
-
-	router := gin.New()
-	router.POST("/callback", h.HandlePaymentCallback)
-
-	req := httptest.NewRequest("POST", "/callback", strings.NewReader(body))
-	req.Header.Set("x-paystack-signature", "invalid-hash-value")
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	router.ServeHTTP(w, req)
-
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400, got %d", w.Code)
+	if code := sendPaystackWebhook(t, bus, `{"event":"charge.success"}`); code != http.StatusInternalServerError {
+		t.Errorf("paystack: expected 500, got %d", code)
 	}
-}
-
-func TestHandlePaymentCallback_InvalidEvent(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	body := `{"event":"invalid.event","data":{"reference":"ref-123"}}`
-	sig := computeHMACSHA512("test-paystack-secret", body)
-
-	bus := &mockBus{}
-	h := buildTestHandler(t, bus)
-	h.cfg.Env.PaystackSecretKey = "test-paystack-secret"
-
-	router := gin.New()
-	router.POST("/callback", h.HandlePaymentCallback)
-
-	req := httptest.NewRequest("POST", "/callback", strings.NewReader(body))
-	req.Header.Set("x-paystack-signature", sig)
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	router.ServeHTTP(w, req)
-
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400, got %d", w.Code)
-	}
-}
-
-func TestHandlePaymentCallback_InvalidFlutterwaveSignature(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	body := `{"event":"charge.completed","data":{"status":"successful"}}`
-
-	bus := &mockBus{}
-	h := buildTestHandler(t, bus)
-	h.cfg.Env.FlutterwaveVerifHash = "test-flw-hash"
-
-	router := gin.New()
-	router.POST("/callback", h.HandlePaymentCallback)
-
-	req := httptest.NewRequest("POST", "/callback", strings.NewReader(body))
-	req.Header.Set("verif-hash", "wrong-hash")
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	router.ServeHTTP(w, req)
-
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400, got %d", w.Code)
-	}
-}
-
-func TestHandlePaymentCallback_FlutterwaveInvalidEvent(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	body := `{"event":"transfer.completed","data":{"status":"successful"}}`
-
-	bus := &mockBus{}
-	h := buildTestHandler(t, bus)
-	h.cfg.Env.FlutterwaveVerifHash = "test-flw-hash"
-
-	router := gin.New()
-	router.POST("/callback", h.HandlePaymentCallback)
-
-	req := httptest.NewRequest("POST", "/callback", strings.NewReader(body))
-	req.Header.Set("verif-hash", "test-flw-hash")
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	router.ServeHTTP(w, req)
-
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400, got %d", w.Code)
+	if code := sendFlutterwaveWebhook(t, bus, `{"event":"charge.completed"}`); code != http.StatusInternalServerError {
+		t.Errorf("flutterwave: expected 500, got %d", code)
 	}
 }
 
@@ -134,56 +104,72 @@ func TestHandleInitiateCheckout_EmptyBody(t *testing.T) {
 	}
 }
 
-func TestHandlePaymentCallback_ValidPaystackWebhookIsPublished(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	body := `{"event":"charge.success","data":{"reference":"ref-123","status":"success","amount":500000}}`
-	sig := computeHMACSHA512("test-paystack-secret", body)
+func TestHandlePaymentCallback_PaystackChargeIsPublished(t *testing.T) {
+	want := contracts.PaymentMetadata{TripID: "trip-1", UserID: "rider-1", TripRating: 5, RiderComment: "Smooth ride", DriverTip: 20_000}
 
-	bus := &mockBus{}
-	h := buildTestHandler(t, bus)
+	object := `{"trip_id":"trip-1","user_id":"rider-1","trip_rating":5,"rider_comment":"Smooth ride","driver_tip":20000}`
+	for name, metadata := range map[string]string{"object": object, "string": strconv.Quote(object)} {
+		t.Run("metadata as "+name, func(t *testing.T) {
+			bus := &mockBus{}
+			// 5,000 naira fare plus a 200 naira tip
+			body := `{"event":"charge.success","data":{"reference":"ref-123","status":"success","amount":520000,"fees":7800,"metadata":` + metadata + `}}`
+			if code := sendPaystackWebhook(t, bus, body); code != http.StatusOK {
+				t.Fatalf("expected 200, got %d", code)
+			}
 
-	router := gin.New()
-	router.POST("/callback", h.HandlePaymentCallback)
-
-	req := httptest.NewRequest("POST", "/callback", strings.NewReader(body))
-	req.Header.Set("x-paystack-signature", sig)
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	router.ServeHTTP(w, req)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", w.Code)
-	}
-
-	payload := publishedWebhook(t, bus)
-	if payload.Provider != types.ProviderPaystack || payload.PaystackWebhook.Data.Reference != "ref-123" {
-		t.Fatalf("expected the parsed paystack webhook to be published, got %+v", payload)
+			payload := publishedWebhook(t, bus)
+			if payload.Provider != types.ProviderPaystack || payload.PaystackWebhook == nil || payload.FlutterwaveWebhook != nil {
+				t.Fatalf("expected only a paystack webhook, got %+v", payload)
+			}
+			webhook := payload.PaystackWebhook
+			if webhook.Event != "charge.success" || webhook.Data.Reference != "ref-123" || webhook.Data.Status != "success" ||
+				webhook.Data.Amount != 520_000 || webhook.Data.ProcessingFee != 7_800 {
+				t.Fatalf("published charge differs: %+v", webhook)
+			}
+			if webhook.Data.Metadata.PaymentMetadata != want {
+				t.Fatalf("metadata = %+v, want %+v", webhook.Data.Metadata.PaymentMetadata, want)
+			}
+		})
 	}
 }
 
-func TestHandlePaymentCallback_ValidFlutterwaveWebhookIsPublished(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	body := `{"event":"charge.completed","data":{"status":"successful","tx_ref":"ref-456","amount":5000}}`
+func TestHandlePaymentCallback_PaystackTransferIsPublished(t *testing.T) {
+	for _, status := range []string{"success", "failed", "reversed"} {
+		t.Run(status, func(t *testing.T) {
+			bus := &mockBus{}
+			// Transfers carry no checkout metadata
+			body := `{"event":"transfer.` + status + `","data":{"reference":"txn-1","status":"` + status + `","amount":490000,` +
+				`"metadata":null,"recipient":{"email":null,"recipient_code":"RCP_1"}}}`
+			if code := sendPaystackWebhook(t, bus, body); code != http.StatusOK {
+				t.Fatalf("expected 200, got %d", code)
+			}
 
+			webhook := publishedWebhook(t, bus).PaystackWebhook
+			if webhook == nil || webhook.Event != "transfer."+status || webhook.Data.Reference != "txn-1" || webhook.Data.Status != status ||
+				webhook.Data.Amount != 490_000 || webhook.Data.Recipient.RecipientCode != "RCP_1" {
+				t.Fatalf("published transfer differs: %+v", webhook)
+			}
+		})
+	}
+}
+
+func TestHandlePaymentCallback_FlutterwaveChargeIsPublished(t *testing.T) {
 	bus := &mockBus{}
-	h := buildTestHandler(t, bus)
-
-	router := gin.New()
-	router.POST("/callback", h.HandlePaymentCallback)
-
-	req := httptest.NewRequest("POST", "/callback", strings.NewReader(body))
-	req.Header.Set("verif-hash", "test-flw-hash")
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	router.ServeHTTP(w, req)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", w.Code)
+	// Flutterwave sends naira, so a tip or a returns payment can include kobo
+	body := `{"event":"charge.completed","data":{"id":77,"tx_ref":"ref-456","amount":5200.5,"currency":"NGN","app_fee":72.81,"status":"successful"},` +
+		`"event.type":"BANK_TRANSFER_TRANSACTION"}`
+	if code := sendFlutterwaveWebhook(t, bus, body); code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", code)
 	}
 
 	payload := publishedWebhook(t, bus)
-	if payload.Provider != types.ProviderFlutterwave || payload.FlutterwaveWebhook.Data.TxRef != "ref-456" {
-		t.Fatalf("expected the parsed flutterwave webhook to be published, got %+v", payload)
+	if payload.Provider != types.ProviderFlutterwave || payload.FlutterwaveWebhook == nil || payload.PaystackWebhook != nil {
+		t.Fatalf("expected only a flutterwave webhook, got %+v", payload)
+	}
+	webhook := payload.FlutterwaveWebhook
+	if webhook.Event != "charge.completed" || webhook.Data.ID != 77 || webhook.Data.TxRef != "ref-456" ||
+		webhook.Data.Status != "successful" || webhook.Data.Amount != 5200.5 || webhook.Data.ProcessingFee != 72.81 {
+		t.Fatalf("published charge differs: %+v", webhook)
 	}
 }
 
@@ -194,8 +180,8 @@ func publishedWebhook(t *testing.T, bus *mockBus) messaging.PaymentWebhookPayloa
 		t.Fatalf("expected 1 published message, got %d", len(bus.publishCalls))
 	}
 	call := bus.publishCalls[0]
-	if call.RoutingKey != messaging.PaymentEventWebhookReceived {
-		t.Fatalf("expected %s, got %s", messaging.PaymentEventWebhookReceived, call.RoutingKey)
+	if call.Exchange != messaging.ServicesExchange || call.RoutingKey != messaging.PaymentEventWebhookReceived {
+		t.Fatalf("published %s to %s", call.RoutingKey, call.Exchange)
 	}
 
 	var payload messaging.PaymentWebhookPayload
