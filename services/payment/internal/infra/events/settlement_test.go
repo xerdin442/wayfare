@@ -18,12 +18,17 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
+var riderID = bson.NewObjectID()
+
 func pendingRideFare() *models.TransactionModel {
 	return &models.TransactionModel{
 		ID:             bson.NewObjectID(),
 		TripID:         bson.NewObjectID(),
 		Amount:         500_000,
 		ExpectedAmount: 520_050,
+		UserID:         riderID,
+		TripRating:     4,
+		RiderComment:   "good",
 		Type:           types.TransactionRideFare,
 		Status:         types.PaymentStatusPending,
 	}
@@ -43,7 +48,7 @@ func requireFailedPayment(t *testing.T, repoStub *payoutRepoStub, bus *busStub) 
 	if !slices.Equal(repoStub.updatedTxn, []string{string(types.PaymentStatusFailed)}) {
 		t.Fatalf("transaction statuses = %v, want one failure", repoStub.updatedTxn)
 	}
-	if msg := published[contracts.WebsocketMessage](t, bus, "user.rider-1"); msg.Type != string(messaging.PaymentEventFailed) {
+	if msg := published[contracts.WebsocketMessage](t, bus, messaging.AmqpEvent("user."+riderID.Hex())); msg.Type != string(messaging.PaymentEventFailed) {
 		t.Fatalf("rider was sent %q, want %q", msg.Type, messaging.PaymentEventFailed)
 	}
 	if slices.Contains(bus.events, messaging.TripCmdCompleted) {
@@ -57,7 +62,7 @@ func TestHandleWebhook_PaystackFailedChargeLeavesTripUnpaid(t *testing.T) {
 	h := NewPaymentEventsHandler(repoStub, bus, &cacheStub{}, &secrets.Secrets{})
 
 	if err := h.HandleWebhook(context.Background(), paystackDelivery(t, fmt.Sprintf(
-		`{"event":"charge.failed","data":{"reference":%q,"status":"failed","amount":520050,"metadata":{"user_id":"rider-1"}}}`,
+		`{"event":"charge.failed","data":{"reference":%q,"status":"failed","amount":520050}}`,
 		txn.ID.Hex(),
 	))); err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -67,7 +72,7 @@ func TestHandleWebhook_PaystackFailedChargeLeavesTripUnpaid(t *testing.T) {
 
 func TestHandleWebhook_FailedPublishLeavesChargeUnsettledForRetry(t *testing.T) {
 	returns := pendingRideFare()
-	returns.TripID, returns.DriverID, returns.Type = bson.ObjectID{}, bson.NewObjectID(), types.TransactionReturns
+	returns.TripID, returns.UserID, returns.DriverID, returns.Type = bson.ObjectID{}, bson.ObjectID{}, bson.NewObjectID(), types.TransactionReturns
 
 	for _, tt := range []struct {
 		name  string
@@ -221,7 +226,6 @@ func flutterwaveCharge(t *testing.T, txn *models.TransactionModel, edit func(*co
 	webhook.Data.Amount = 5200.50
 	webhook.Data.ProcessingFee = 72.81
 	webhook.Data.TxRef = txn.ID.Hex()
-	webhook.Data.Meta = contracts.PaymentMetadata{UserID: "rider-1", TripRating: 4, RiderComment: "good"}
 	if edit != nil {
 		edit(webhook)
 	}
@@ -252,7 +256,7 @@ func TestHandleWebhook_FlutterwaveRideFareCompletesTrip(t *testing.T) {
 	if got := published[messaging.TripUpdateQueuePayload](t, bus, messaging.TripCmdCompleted); got != want {
 		t.Fatalf("completion = %+v, want %+v", got, want)
 	}
-	if msg := published[contracts.WebsocketMessage](t, bus, "user.rider-1"); msg.Type != string(messaging.PaymentEventSuccess) {
+	if msg := published[contracts.WebsocketMessage](t, bus, messaging.AmqpEvent("user."+riderID.Hex())); msg.Type != string(messaging.PaymentEventSuccess) {
 		t.Fatalf("rider was sent %q, want %q", msg.Type, messaging.PaymentEventSuccess)
 	}
 }
