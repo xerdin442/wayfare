@@ -177,7 +177,7 @@ func (s *PaymentService) generateFlutterwaveCheckout(ctx context.Context, req *c
 		return "", err
 	}
 
-	if !checkoutInfo.Status || checkoutInfo.Data.Link == "" {
+	if checkoutInfo.Status != "success" || checkoutInfo.Data.Link == "" {
 		log.Error().
 			Str("message", checkoutInfo.Message).
 			Msg("Flutterwave did not return a checkout link")

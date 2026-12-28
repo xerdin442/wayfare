@@ -184,10 +184,10 @@ func paystackError() string {
 	return `{"status":false,"message":"unavailable","type":"api_error","code":"500"}`
 }
 func flutterwaveOK() string {
-	return `{"status":true,"message":"success","data":{"link":"https://checkout.flutterwave.com/test"}}`
+	return `{"status":"success","message":"Hosted Link","data":{"link":"https://checkout.flutterwave.com/test"}}`
 }
 func flutterwaveError() string {
-	return `{"status":false,"message":"unavailable","error_id":"err-1","code":"500"}`
+	return `{"status":"error","message":"unavailable","error_id":"err-1","code":"500"}`
 }
 
 func newPaystackOK(t *testing.T) (svr *httptest.Server, transport *interceptRoundTripper) {
