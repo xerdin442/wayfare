@@ -66,6 +66,9 @@ func startProviders(t *testing.T) *providers {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Errorf("invalid checkout request: %v", err)
 		}
+		if req.CallbackURL != "http://localhost/pay" {
+			t.Errorf("checkout returns customers to the wrong page: %q", req.CallbackURL)
+		}
 		p.mu.Lock()
 		p.checkouts = append(p.checkouts, req)
 		p.mu.Unlock()
