@@ -172,7 +172,7 @@ func (h *PaymentEventsHandler) verifyFlutterwaveTransaction(ctx context.Context,
 	if verification.Status != "success" || verification.Data.Status != "successful" {
 		return false, nil
 	}
-	if verification.Data.TxRef != txRef {
+	if verification.Data.TxRef != txRef || verification.Data.Currency != contracts.CurrencyNGN {
 		return false, nil
 	}
 	if int64(math.Round(verification.Data.Amount*100)) != expectedAmount {
@@ -656,7 +656,7 @@ func (h *PaymentEventsHandler) HandleDriverPayout(ctx context.Context, p messagi
 	}
 
 	transferPayload, err := json.Marshal(contracts.BulkTransferPayload{
-		Currency:  "NGN",
+		Currency:  contracts.CurrencyNGN,
 		Source:    "balance",
 		Transfers: transfers,
 	})

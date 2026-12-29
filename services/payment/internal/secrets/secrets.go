@@ -11,6 +11,7 @@ import (
 type Secrets struct {
 	ServicePort            int
 	Environment            string
+	FrontendUrl            string
 	MongoUri               string
 	RedisUri               string
 	AmqpUri                string
@@ -27,6 +28,7 @@ func Load() *Secrets {
 	return &Secrets{
 		ServicePort:            getInt("SERVICE_PORT"),
 		Environment:            getStr("ENVIRONMENT"),
+		FrontendUrl:            getStr("FRONTEND_URL"),
 		MongoUri:               getStr("MONGO_URI"),
 		RedisUri:               getStr("REDIS_URI"),
 		AmqpUri:                getStr("AMQP_URI"),

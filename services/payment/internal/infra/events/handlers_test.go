@@ -560,7 +560,7 @@ func TestHandleWebhook_FlutterwaveReturnsWithKoboClearsReturns(t *testing.T) {
 	txnID := bson.NewObjectID()
 	driverID := bson.NewObjectID()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, `{"status":"success","data":{"id":77,"tx_ref":%q,"status":"successful","amount":1234.56}}`, txnID.Hex())
+		fmt.Fprintf(w, `{"status":"success","data":{"id":77,"tx_ref":%q,"status":"successful","amount":1234.56,"currency":"NGN"}}`, txnID.Hex())
 	}))
 	defer srv.Close()
 

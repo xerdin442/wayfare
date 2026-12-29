@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/xerdin442/wayfare/services/payment/internal/secrets"
@@ -237,7 +238,7 @@ func flutterwaveCharge(t *testing.T, txn *models.TransactionModel, edit func(*co
 }
 
 func verification(ref, status string, amount float64) string {
-	return fmt.Sprintf(`{"status":"success","data":{"id":77,"tx_ref":%q,"status":%q,"amount":%.2f}}`, ref, status, amount)
+	return fmt.Sprintf(`{"status":"success","data":{"id":77,"tx_ref":%q,"status":%q,"amount":%.2f,"currency":"NGN"}}`, ref, status, amount)
 }
 
 func TestHandleWebhook_FlutterwaveRideFareCompletesTrip(t *testing.T) {
@@ -273,6 +274,7 @@ func TestHandleWebhook_FlutterwaveUnverifiedChargeFails(t *testing.T) {
 		{"rejected by the API", http.StatusNotFound, `{"status":"error"}`},
 		{"not successful", http.StatusOK, verification(ref, "pending", 5200.50)},
 		{"another transaction", http.StatusOK, verification("other", "successful", 5200.50)},
+		{"another currency", http.StatusOK, strings.Replace(verification(ref, "successful", 5200.50), "NGN", "GHS", 1)},
 		{"smaller amount", http.StatusOK, verification(ref, "successful", 52.01)},
 	}
 

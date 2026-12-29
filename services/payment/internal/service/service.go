@@ -40,6 +40,10 @@ type paymentRepository interface {
 // checkoutSessionReuseWindow is how long a retry can reuse an unpaid checkout session.
 const checkoutSessionReuseWindow = 30 * time.Minute
 
+// paymentRedirectPath is where customers land whether they paid or cancelled; Flutterwave
+// adds the outcome as a query parameter. A placeholder until the frontend's routes are confirmed.
+const paymentRedirectPath = "/pay/status"
+
 type paymentCache interface {
 	Exists(ctx context.Context, keys ...string) *redis.IntCmd
 	Set(ctx context.Context, key string, value interface{}, expiration time.Duration) *redis.StatusCmd
@@ -187,6 +191,16 @@ func (s *PaymentService) generateFlutterwaveCheckout(ctx context.Context, req *c
 	return checkoutInfo.Data.Link, nil
 }
 
+// paymentRedirectURL is the frontend page that customers return to after a checkout.
+// FRONTEND_URL is only a domain, because the gateway also uses it for cookies.
+func (s *PaymentService) paymentRedirectURL() string {
+	scheme := "https"
+	if s.env.Environment == "development" {
+		scheme = "http"
+	}
+	return fmt.Sprintf("%s://%s%s", scheme, s.env.FrontendUrl, paymentRedirectPath)
+}
+
 func (s *PaymentService) buildCheckoutPayloads(req *pb.InitiateCheckoutRequest, txnID string, amount, tipAmount int64) (
 	*contracts.PaystackCheckoutRequest,
 	*contracts.FlutterwaveCheckoutRequest,
@@ -215,9 +229,11 @@ func (s *PaymentService) buildCheckoutPayloads(req *pb.InitiateCheckoutRequest, 
 	}
 
 	flutterwavePayload := &contracts.FlutterwaveCheckoutRequest{
-		Amount: float64(amount+tipAmount) / 100, // naira amount, keeping kobo as decimals
-		TxRef:  txnID,
-		Meta:   metadata,
+		Amount:      float64(amount+tipAmount) / 100, // naira amount, keeping kobo as decimals
+		Currency:    contracts.CurrencyNGN,
+		TxRef:       txnID,
+		RedirectURL: s.paymentRedirectURL(),
+		Meta:        metadata,
 		Customer: &contracts.FlutterwaveCustomer{
 			Email: req.Email,
 		},
