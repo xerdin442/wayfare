@@ -102,6 +102,9 @@ func startProviders(t *testing.T) *providers {
 			t.Errorf("invalid checkout request: %v", err)
 		}
 		p.mu.Lock()
+		if req.Currency != "NGN" || req.RedirectURL != "http://localhost/pay/success" {
+			t.Errorf("checkout is missing a required field: %+v", req)
+		}
 		p.flutterwaveCheckouts = append(p.flutterwaveCheckouts, req)
 		p.mu.Unlock()
 
