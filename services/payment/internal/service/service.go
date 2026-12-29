@@ -328,6 +328,9 @@ func (s *PaymentService) InitiateCheckout(ctx context.Context, req *pb.InitiateC
 		filterID = trip.ID.Hex()
 		txnData = repo.CreateTransactionData{
 			TripID:         filterID,
+			UserID:         req.UserId,
+			TripRating:     int32(req.TripRating),
+			RiderComment:   req.RiderComment,
 			Amount:         trip.RideFare,
 			ExpectedAmount: trip.RideFare + tipAmount,
 			Type:           types.TransactionRideFare,

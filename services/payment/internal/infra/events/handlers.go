@@ -319,7 +319,7 @@ func (h *PaymentEventsHandler) handleFlutterwaveWebhook(ctx context.Context, web
 	}
 
 	txnFee := int64(math.Round(webhook.Data.ProcessingFee * 100))
-	return h.settleCharge(ctx, transaction, types.ProviderFlutterwave, updatedStatus, webhook.Data.Meta, txnFee)
+	return h.settleCharge(ctx, transaction, types.ProviderFlutterwave, updatedStatus, contracts.PaymentMetadata{}, txnFee)
 }
 
 // settlePayout records the result of a driver transfer. A successful transfer is taken
@@ -434,6 +434,20 @@ func (h *PaymentEventsHandler) reversePayout(ctx context.Context, transaction *m
 
 // settleCharge records the result of a checkout. The trip, driver and tip come
 // from the stored transaction; the metadata only supplies the rating and comment.
+// checkoutDetails returns who paid and how they rated the trip. Checkouts opened before
+// these were stored on the transaction only have them in the provider's metadata.
+func checkoutDetails(transaction *models.TransactionModel, metadata contracts.PaymentMetadata) contracts.PaymentMetadata {
+	switch {
+	case !transaction.UserID.IsZero():
+		metadata.UserID = transaction.UserID.Hex()
+		metadata.TripRating = int64(transaction.TripRating)
+		metadata.RiderComment = transaction.RiderComment
+	case metadata.UserID == "" && !transaction.DriverID.IsZero():
+		metadata.UserID = transaction.DriverID.Hex()
+	}
+	return metadata
+}
+
 func (h *PaymentEventsHandler) settleCharge(
 	ctx context.Context,
 	transaction *models.TransactionModel,
@@ -443,6 +457,7 @@ func (h *PaymentEventsHandler) settleCharge(
 	fee int64,
 ) error {
 	txnID := transaction.ID.Hex()
+	details := checkoutDetails(transaction, metadata)
 
 	tip := transactionExpectedAmount(transaction) - transaction.Amount
 
@@ -462,8 +477,8 @@ func (h *PaymentEventsHandler) settleCharge(
 		case transaction.Type == types.TransactionRideFare && !transaction.TripID.IsZero():
 			if err := h.markTripAsCompleted(ctx, &messaging.TripUpdateQueuePayload{
 				TripID:         transaction.TripID.Hex(),
-				RiderComment:   metadata.RiderComment,
-				Rating:         metadata.TripRating,
+				RiderComment:   details.RiderComment,
+				Rating:         details.TripRating,
 				DriverTip:      tip,
 				TransactionFee: fee,
 			}); err != nil {
@@ -477,12 +492,8 @@ func (h *PaymentEventsHandler) settleCharge(
 	}
 	telemetry.RecordSettled(ctx, transaction.Type, provider, status, 1)
 
-	userID := metadata.UserID
-	if userID == "" && !transaction.DriverID.IsZero() {
-		userID = transaction.DriverID.Hex()
-	}
-	if userID != "" {
-		if err := h.sendTransactionStatus(ctx, userID, status); err != nil {
+	if details.UserID != "" {
+		if err := h.sendTransactionStatus(ctx, details.UserID, status); err != nil {
 			log.Warn().Err(err).Str("txn_id", txnID).Msg("Failed to send transaction status to user")
 		}
 	}

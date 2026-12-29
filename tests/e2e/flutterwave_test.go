@@ -33,15 +33,16 @@ func TestFlutterwaveTakesPaymentsWhilePaystackIsDown(t *testing.T) {
 
 	// The rider's checkout falls back to Flutterwave
 	reference := s.payWithFlutterwave(providers, 1, rider, "/api/v1/trip/"+tripID+"/pay", contracts.InitiateCheckoutRequest{
-		Email: riderEmail, TripRating: 5, DriverTip: driverTip / 100,
+		Email: riderEmail, TripRating: 5, RiderComment: "Smooth ride", DriverTip: driverTip / 100,
 	}, (rideFare+driverTip)/100)
 	if attempts := len(providers.sentCheckouts()); attempts != 3 {
 		t.Fatalf("Paystack was tried %d times, expected 3", attempts)
 	}
 
+	rider.expect(messaging.PaymentEventSuccess, nil)
 	driver.expect(messaging.TripCmdCompleted, nil)
-	if trip := s.waitForTrip(tripID, types.TripStatusCompleted); trip.DriverTip != driverTip {
-		t.Fatalf("tip = %d, expected %d", trip.DriverTip, driverTip)
+	if trip := s.waitForTrip(tripID, types.TripStatusCompleted); trip.Rating != 5 || trip.RiderComment != "Smooth ride" || trip.DriverTip != driverTip {
+		t.Fatalf("the rating or tip was not stored: %+v", trip)
 	}
 	s.waitForDriver(driverID, "the driver to be credited", func(d *models.DriverModel) bool {
 		return d.AvailableBalance == driverEarnings && d.TotalCompletedTrips == 1

@@ -159,15 +159,15 @@ type PaystackWebhookPayload struct {
 	} `json:"data"`
 }
 
+// FlutterwaveWebhookPayload has no checkout metadata, because Flutterwave doesn't send it.
 type FlutterwaveWebhookPayload struct {
 	Event string `json:"event"`
 	Data  struct {
-		ID            int64           `json:"id"`
-		Status        string          `json:"status"`
-		Amount        float64         `json:"amount"`
-		TxRef         string          `json:"tx_ref"`
-		ProcessingFee float64         `json:"app_fee"`
-		Meta          PaymentMetadata `json:"meta"`
+		ID            int64   `json:"id"`
+		Status        string  `json:"status"`
+		Amount        float64 `json:"amount"`
+		TxRef         string  `json:"tx_ref"`
+		ProcessingFee float64 `json:"app_fee"`
 	} `json:"data"`
 }
 

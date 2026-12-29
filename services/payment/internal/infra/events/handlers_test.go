@@ -585,7 +585,6 @@ func TestHandleWebhook_FlutterwaveReturnsWithKoboClearsReturns(t *testing.T) {
 	webhook.Data.Status = "successful"
 	webhook.Data.Amount = 1234.56
 	webhook.Data.TxRef = txnID.Hex()
-	webhook.Data.Meta = contracts.PaymentMetadata{UserID: driverID.Hex()}
 
 	err := h.HandleWebhook(context.Background(), amqpDelivery(t, "payment.webhook", messaging.PaymentWebhookPayload{
 		Provider:           types.ProviderFlutterwave,
@@ -599,6 +598,7 @@ func TestHandleWebhook_FlutterwaveReturnsWithKoboClearsReturns(t *testing.T) {
 	if reset.DriverID != driverID.Hex() || !reset.OutstandingReturnsReset {
 		t.Fatalf("expected a returns reset for the driver, got %+v", reset)
 	}
+	published[contracts.WebsocketMessage](t, bus, messaging.AmqpEvent("user."+driverID.Hex()))
 	for _, event := range bus.events {
 		if event == messaging.TripCmdCompleted {
 			t.Fatal("a returns payment must not complete a trip")
