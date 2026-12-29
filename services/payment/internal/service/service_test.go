@@ -106,7 +106,7 @@ func buildPaymentService(repo *paymentRepoStub, cache *paymentCacheStub, bus *pa
 		repo:       repo,
 		cache:      cache,
 		bus:        bus,
-		env:        &secrets.Secrets{PaystackApiUrl: "http://paystack.test", PaystackSecretKey: "ps-secret", FlutterwaveApiUrl: "http://flutterwave.test", FlutterwaveSecretKey: "fw-secret"},
+		env:        &secrets.Secrets{PaystackApiUrl: "http://paystack.test", PaystackSecretKey: "ps-secret", FlutterwaveApiUrl: "http://flutterwave.test", FlutterwaveSecretKey: "fw-secret", Environment: "development", FrontendUrl: "wayfare.test"},
 		httpClient: http.DefaultClient,
 	}
 }
@@ -960,6 +960,27 @@ func TestPayInitiate_Returns_RejectsInvalidRequests(t *testing.T) {
 			})
 			if grpcCode(err) != tc.wantCode {
 				t.Fatalf("expected %v, got %v", tc.wantCode, grpcCode(err))
+			}
+		})
+	}
+}
+
+func TestPayBuildCheckoutPayloads_FlutterwaveCurrencyAndRedirect(t *testing.T) {
+	for environment, want := range map[string]string{
+		"development": "http://wayfare.test/pay/success",
+		"staging":     "https://wayfare.test/pay/success",
+		"production":  "https://wayfare.test/pay/success",
+	} {
+		t.Run(environment, func(t *testing.T) {
+			svc := buildPaymentService(nil, nil, nil)
+			svc.env.Environment = environment
+
+			_, fw, err := svc.buildCheckoutPayloads(&pb.InitiateCheckoutRequest{Email: "user@test.com"}, "txn-123", 500000, 0)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if fw.RedirectURL != want || fw.Currency != "NGN" {
+				t.Fatalf("got %s and %q, want %s and NGN", fw.RedirectURL, fw.Currency, want)
 			}
 		})
 	}

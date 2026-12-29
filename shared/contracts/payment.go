@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 )
 
+// CurrencyNGN is the only currency we charge in.
+const CurrencyNGN = "NGN"
+
 type GatewayErrorResponse struct {
 	Message string `json:"message,omitempty"`
 	Code    string `json:"code,omitempty"`
@@ -46,10 +49,12 @@ type FlutterwaveCustomer struct {
 }
 
 type FlutterwaveCheckoutRequest struct {
-	Amount   float64              `json:"amount"`
-	TxRef    string               `json:"tx_ref"`
-	Customer *FlutterwaveCustomer `json:"customer"`
-	Meta     *PaymentMetadata     `json:"meta"`
+	Amount      float64              `json:"amount"`
+	Currency    string               `json:"currency"`
+	TxRef       string               `json:"tx_ref"`
+	RedirectURL string               `json:"redirect_url"` // where the customer goes after paying
+	Customer    *FlutterwaveCustomer `json:"customer"`
+	Meta        *PaymentMetadata     `json:"meta"`
 }
 
 type FlutterwaveCheckoutResponse struct {
