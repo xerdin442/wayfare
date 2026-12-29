@@ -40,9 +40,10 @@ type paymentRepository interface {
 // checkoutSessionReuseWindow is how long a retry can reuse an unpaid checkout session.
 const checkoutSessionReuseWindow = 30 * time.Minute
 
-// paymentRedirectPath is where customers land whether they paid or cancelled; Flutterwave
-// adds the outcome as a query parameter. A placeholder until the frontend's routes are confirmed.
-const paymentRedirectPath = "/pay/status"
+// paymentRedirectPath is where both providers send customers after a checkout. Flutterwave adds
+// the outcome to the URL, also when they cancel; Paystack only adds the transaction reference.
+// A placeholder until the frontend's routes are confirmed.
+const paymentRedirectPath = "/pay"
 
 type paymentCache interface {
 	Exists(ctx context.Context, keys ...string) *redis.IntCmd
@@ -226,6 +227,8 @@ func (s *PaymentService) buildCheckoutPayloads(req *pb.InitiateCheckoutRequest, 
 		Reference: txnID,
 		Channels:  []string{"bank_transfer"},
 		Metadata:  string(paystackMetadata),
+
+		CallbackURL: s.paymentRedirectURL(),
 	}
 
 	flutterwavePayload := &contracts.FlutterwaveCheckoutRequest{

@@ -965,19 +965,22 @@ func TestPayInitiate_Returns_RejectsInvalidRequests(t *testing.T) {
 	}
 }
 
-func TestPayBuildCheckoutPayloads_FlutterwaveCurrencyAndRedirect(t *testing.T) {
+func TestPayBuildCheckoutPayloads_BothProvidersReturnToTheFrontend(t *testing.T) {
 	for environment, want := range map[string]string{
-		"development": "http://wayfare.test/pay/status",
-		"staging":     "https://wayfare.test/pay/status",
-		"production":  "https://wayfare.test/pay/status",
+		"development": "http://wayfare.test/pay",
+		"staging":     "https://wayfare.test/pay",
+		"production":  "https://wayfare.test/pay",
 	} {
 		t.Run(environment, func(t *testing.T) {
 			svc := buildPaymentService(nil, nil, nil)
 			svc.env.Environment = environment
 
-			_, fw, err := svc.buildCheckoutPayloads(&pb.InitiateCheckoutRequest{Email: "user@test.com"}, "txn-123", 500000, 0)
+			ps, fw, err := svc.buildCheckoutPayloads(&pb.InitiateCheckoutRequest{Email: "user@test.com"}, "txn-123", 500000, 0)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
+			}
+			if ps.CallbackURL != want {
+				t.Fatalf("paystack: got %s, want %s", ps.CallbackURL, want)
 			}
 			if fw.RedirectURL != want || fw.Currency != "NGN" {
 				t.Fatalf("got %s and %q, want %s and NGN", fw.RedirectURL, fw.Currency, want)
