@@ -40,8 +40,9 @@ type paymentRepository interface {
 // checkoutSessionReuseWindow is how long a retry can reuse an unpaid checkout session.
 const checkoutSessionReuseWindow = 30 * time.Minute
 
-// paymentRedirectPath is a placeholder until the frontend's routes are confirmed.
-const paymentRedirectPath = "/pay/success"
+// paymentRedirectPath is where customers land whether they paid or cancelled; Flutterwave
+// adds the outcome as a query parameter. A placeholder until the frontend's routes are confirmed.
+const paymentRedirectPath = "/pay/status"
 
 type paymentCache interface {
 	Exists(ctx context.Context, keys ...string) *redis.IntCmd

@@ -967,9 +967,9 @@ func TestPayInitiate_Returns_RejectsInvalidRequests(t *testing.T) {
 
 func TestPayBuildCheckoutPayloads_FlutterwaveCurrencyAndRedirect(t *testing.T) {
 	for environment, want := range map[string]string{
-		"development": "http://wayfare.test/pay/success",
-		"staging":     "https://wayfare.test/pay/success",
-		"production":  "https://wayfare.test/pay/success",
+		"development": "http://wayfare.test/pay/status",
+		"staging":     "https://wayfare.test/pay/status",
+		"production":  "https://wayfare.test/pay/status",
 	} {
 		t.Run(environment, func(t *testing.T) {
 			svc := buildPaymentService(nil, nil, nil)
