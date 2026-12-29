@@ -53,7 +53,7 @@ type FlutterwaveCheckoutRequest struct {
 }
 
 type FlutterwaveCheckoutResponse struct {
-	Status  bool   `json:"status"`
+	Status  string `json:"status"` // "success" or "error", unlike Paystack's bool
 	Message string `json:"message"`
 	Data    struct {
 		Link string `json:"link"`
