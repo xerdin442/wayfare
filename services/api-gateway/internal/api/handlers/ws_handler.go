@@ -406,6 +406,10 @@ func (h *RouteHandler) handleTripAccept(ctx context.Context, client *ws.Client, 
 	// The rider may have cancelled while the request was pending
 	details, err := h.cfg.Clients.Trip.GetTripDetails(ctx, &pb.TripDetailsRequest{TripId: trip.ID})
 	if err != nil {
+		// The offer is already used up, so without this the rider would wait on nobody
+		if passErr := h.passTripToNextDriver(ctx, trip, client.UserID); passErr != nil {
+			return fmt.Errorf("failed to pass trip to next driver: %w", passErr)
+		}
 		return fmt.Errorf("failed to fetch trip details: %w", err)
 	}
 	if types.TripStatus(details.Status) != types.TripStatusSearching {

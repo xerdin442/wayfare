@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/xerdin442/wayfare/services/api-gateway/internal/api/middleware"
 	"github.com/xerdin442/wayfare/services/api-gateway/internal/client"
+	"github.com/xerdin442/wayfare/services/api-gateway/internal/secrets"
 	"github.com/xerdin442/wayfare/services/api-gateway/internal/ws"
 	"github.com/xerdin442/wayfare/shared/contracts"
 	"github.com/xerdin442/wayfare/shared/messaging"
@@ -32,24 +34,40 @@ const (
 	testTripID   = "trip-1"
 )
 
-// wsTripClient serves trip details from a map; unknown trips are not found
+// wsTripClient serves trip details from a map; unknown trips are not found.
+// When err is set, every call fails with it.
 type wsTripClient struct {
 	pb.TripServiceClient
 	trips map[string]*pb.TripDetailsResponse
+	err   error
 }
 
 func (m *wsTripClient) GetTripDetails(ctx context.Context, in *pb.TripDetailsRequest, opts ...grpc.CallOption) (*pb.TripDetailsResponse, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
 	if trip, ok := m.trips[in.TripId]; ok {
 		return trip, nil
 	}
 	return nil, status.Error(codes.NotFound, "no document found")
 }
 
+func (m *wsTripClient) GetRegionBounds(ctx context.Context, in *pb.RegionBoundsRequest, opts ...grpc.CallOption) (*pb.RegionBoundsResponse, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
+	return &pb.RegionBoundsResponse{RegionId: "lagos", MinLatitude: in.Pickup.Latitude, MinLongitude: in.Pickup.Longitude}, nil
+}
+
 type wsDriverClient struct {
 	pb.DriverServiceClient
+	err error
 }
 
 func (m *wsDriverClient) GetDriverProfile(ctx context.Context, in *pb.GetProfileRequest, opts ...grpc.CallOption) (*pb.DriverProfileResponse, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
 	return &pb.DriverProfileResponse{Driver: &pb.Driver{Id: in.UserId, Name: "Verified Driver", CarPlate: "ABC-123"}}, nil
 }
 
@@ -59,6 +77,10 @@ type wsTestEnv struct {
 	redis *miniredis.Miniredis
 	trips map[string]*pb.TripDetailsResponse
 	hub   *ws.Hub
+
+	env          *secrets.Secrets
+	tripClient   *wsTripClient
+	driverClient *wsDriverClient
 }
 
 func newWSTestEnv(t *testing.T) *wsTestEnv {
@@ -66,6 +88,14 @@ func newWSTestEnv(t *testing.T) *wsTestEnv {
 	gin.SetMode(gin.TestMode)
 
 	mr := miniredis.RunT(t)
+	// Closed connections still clear their presence, so let them finish before Redis stops
+	t.Cleanup(func() {
+		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			if !slices.ContainsFunc(mr.Keys(), func(key string) bool { return strings.HasPrefix(key, ws.PresenceKey("")) }) {
+				return
+			}
+		}
+	})
 	bus := &mockBus{}
 	trips := map[string]*pb.TripDetailsResponse{
 		testTripID: {UserId: testRiderID, DriverId: testDriverID, Status: string(types.TripStatusMatched), RideFare: 500000},
@@ -74,10 +104,9 @@ func newWSTestEnv(t *testing.T) *wsTestEnv {
 	h := buildTestHandler(t, bus)
 	h.cfg.Cache = redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	h.cfg.Connections = ws.NewHub()
-	h.cfg.Clients = &client.Registry{
-		Trip:   &wsTripClient{trips: trips},
-		Driver: &wsDriverClient{},
-	}
+	tripClient := &wsTripClient{trips: trips}
+	driverClient := &wsDriverClient{}
+	h.cfg.Clients = &client.Registry{Trip: tripClient, Driver: driverClient}
 	h.ws = New(h.cfg).ws
 
 	m := middleware.New(h.cfg)
@@ -94,6 +123,10 @@ func newWSTestEnv(t *testing.T) *wsTestEnv {
 		redis: mr,
 		trips: trips,
 		hub:   h.cfg.Connections,
+
+		env:          h.cfg.Env,
+		tripClient:   tripClient,
+		driverClient: driverClient,
 	}
 }
 
