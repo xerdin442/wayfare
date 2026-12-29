@@ -71,6 +71,9 @@ type PaystackCheckoutRequest struct {
 	Reference string   `json:"reference"`
 	Channels  []string `json:"channels"`
 	Metadata  string   `json:"metadata"`
+
+	// CallbackURL overrides the callback URL set on the Paystack dashboard
+	CallbackURL string `json:"callback_url"`
 }
 
 type PaystackCheckoutResponse struct {
