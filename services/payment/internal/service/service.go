@@ -42,7 +42,7 @@ const checkoutSessionReuseWindow = 30 * time.Minute
 
 // paymentRedirectPath is where customers land whether they paid or cancelled; Flutterwave
 // adds the outcome as a query parameter. A placeholder until the frontend's routes are confirmed.
-const paymentRedirectPath = "/pay/status"
+const paymentRedirectPath = "/pay"
 
 type paymentCache interface {
 	Exists(ctx context.Context, keys ...string) *redis.IntCmd
